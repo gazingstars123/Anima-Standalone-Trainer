@@ -1672,7 +1672,16 @@ class LLMAdapterAttention(nn.Module):
             cos, sin = position_embeddings_context
             key_states = _adapter_apply_rotary_pos_emb(key_states, cos, sin)
 
+        keep = None
+        if mask is not None and mask.dtype == torch.bool:
+            # A row with no True key (a dropped caption encodes "" to zero Qwen tokens) is a fully masked softmax: some
+            # SDPA backends (seen on H100) return finite output but NaN gradients for it. Let such rows attend to every
+            # key, then zero their output, which is what an empty context should contribute.
+            keep = mask.any(dim=-1, keepdim=True)
+            mask = mask | ~keep
         attn_output = F.scaled_dot_product_attention(query_states, key_states, value_states, attn_mask=mask)
+        if keep is not None:
+            attn_output = attn_output * keep.to(attn_output.dtype)
 
         attn_output = attn_output.transpose(1, 2).reshape(*input_shape, -1).contiguous()
         attn_output = self.o_proj(attn_output)
