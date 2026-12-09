@@ -1745,19 +1745,25 @@ app.get('/api/jobs/:name/tensorboard/status', (req, res) => {
 
 // --- Samples API ---
 
-function collectImages(dir, relBase, jobName) {
+// onlyDirs: when set, recurse only into subfolders with these names. output/ also holds latent_stage/ (thousands of
+// folders) and *-state/ checkpoints; walking them on every 3 s poll, synchronously over the WSL /mnt/g link, took
+// 10+ s and stalled the whole server. Every trainer writes samples to output/sample.
+function collectImages(dir, relBase, jobName, onlyDirs = null) {
     const images = [];
     if (!fs.existsSync(dir)) return images;
-    fs.readdirSync(dir, { withFileTypes: true }).forEach(entry => {
+    const entries = fs.readdirSync(dir, { withFileTypes: true });
+    const names = new Set(entries.map(e => e.name.toLowerCase()));
+    entries.forEach(entry => {
         const fullPath = path.join(dir, entry.name);
         if (entry.isDirectory()) {
+            if (onlyDirs && !onlyDirs.includes(entry.name)) return;
             // Recurse into subdirectories (e.g. output/sample/)
             images.push(...collectImages(fullPath, path.join(relBase, entry.name), jobName));
         } else if (/\.(png|jpg|jpeg|webp)$/i.test(entry.name)) {
             // Skip sidecar JPG files so we don't display duplicates and break the sort order
             if (entry.name.toLowerCase().endsWith('.jpg')) {
                 const pngName = entry.name.slice(0, -4) + '.png';
-                if (fs.existsSync(path.join(dir, pngName))) {
+                if (names.has(pngName.toLowerCase())) {
                     return;
                 }
             }
@@ -1782,7 +1788,7 @@ app.get('/api/jobs/:name/samples', (req, res) => {
 
         let images = [];
         images.push(...collectImages(samplesDir, 'samples', req.params.name));
-        images.push(...collectImages(outputDir, 'output', req.params.name));
+        images.push(...collectImages(outputDir, 'output', req.params.name, ['sample']));
 
         images.sort((a, b) => b.mtime - a.mtime);
         res.set('Cache-Control', 'no-store');
