@@ -567,21 +567,27 @@ class LoKrModule(torch.nn.Module):
         rank_dropout=None,
         module_dropout=None,
         factor: int = -1,
+        saved_layout=None,
         **kwargs,
     ):
         super().__init__()
         self.lora_name = lora_name
         in_dim = org_module.in_features
         out_dim = org_module.out_features
-        self.in_m, self.in_n = lokr_factorization(in_dim, factor)
-        self.out_m, self.out_n = lokr_factorization(out_dim, factor)
+        if saved_layout is None:
+            self.in_m, self.in_n = lokr_factorization(in_dim, factor)
+            self.out_m, self.out_n = lokr_factorization(out_dim, factor)
+        else:
+            (self.out_m, self.in_m), (self.out_n, self.in_n), full = saved_layout
+            if self.out_m * self.out_n != out_dim or self.in_m * self.in_n != in_dim:
+                raise ValueError(f"{lora_name}: saved LoKr dimensions do not match the base layer")
         self.lora_dim = int(lora_dim)
 
         # w1 is always a small full matrix (out_m x in_m)
         self.lokr_w1 = torch.nn.Parameter(torch.empty(self.out_m, self.in_m))
         torch.nn.init.kaiming_uniform_(self.lokr_w1, a=math.sqrt(5))
 
-        self.use_w2 = self.lora_dim >= max(self.out_n, self.in_n) / 2
+        self.use_w2 = full if saved_layout is not None else self.lora_dim >= max(self.out_n, self.in_n) / 2
         if self.use_w2:
             self.lokr_w2 = torch.nn.Parameter(torch.zeros(self.out_n, self.in_n))
         else:
@@ -668,12 +674,25 @@ class LoKrModule(torch.nn.Module):
         self.org_module.load_state_dict(org_sd)
 
 
-def _make_lokr_class(factor: int):
+def _saved_lokr_layout(sd, name):
+    w1 = sd[name + ".lokr_w1"]
+    w2 = sd.get(name + ".lokr_w2")
+    if w2 is not None:
+        return tuple(w1.shape), tuple(w2.shape), True
+    a, b = sd[name + ".lokr_w2_a"], sd[name + ".lokr_w2_b"]
+    if a.shape[1] != b.shape[0]:
+        raise ValueError(f"{name}: inconsistent LoKr rank")
+    return tuple(w1.shape), (a.shape[0], b.shape[1]), False
+
+
+def _make_lokr_class(factor: int, layouts=None):
     """Constructor used by LoRANetwork: LoKr for Linear, plain LoRA for anything else (e.g. Conv2d)."""
 
     def build(lora_name, org_module, multiplier, lora_dim, alpha, **kw):
         if org_module.__class__.__name__ == "Linear":
-            return LoKrModule(lora_name, org_module, multiplier, lora_dim, alpha, factor=factor, **kw)
+            layout = layouts[lora_name] if layouts is not None else None
+            return LoKrModule(lora_name, org_module, multiplier, lora_dim, alpha,
+                              factor=factor, saved_layout=layout, **kw)
         return LoRAModule(lora_name, org_module, multiplier, lora_dim, alpha, **kw)
 
     return build
@@ -961,6 +980,8 @@ def create_network(
             logger.warning("rank_dropout is ignored for LoKr")
             rank_dropout = None
     elif algo in ("loha", "dora"):
+        if algo == "dora" and neuron_dropout:
+            raise ValueError("DoRA does not support network_dropout. Set it to 0 or use module_dropout.")
         extra["module_class"] = _make_linear_only_class(LoHaModule if algo == "loha" else DoRAModule)
         logger.info(f"network type: {'LoHa' if algo == 'loha' else 'DoRA'}")
         if rank_dropout is not None:
@@ -1059,8 +1080,9 @@ def create_network_from_weights(multiplier, file, ae, text_encoders, unet, weigh
         for k, v in weights_sd.items():
             if k.endswith(".lokr_w1"):
                 modules_alpha.setdefault(k[: -len(".lokr_w1")], torch.tensor(float(modules_dim.get(k[: -len(".lokr_w1")], 1))))
-        # factor only shapes the trainable params; merge_to() reads the real tensors from the file
-        module_class = _make_lokr_class(-1)
+        layouts = {k[:-len(".lokr_w1")]: _saved_lokr_layout(weights_sd, k[:-len(".lokr_w1")])
+                   for k in weights_sd if k.endswith(".lokr_w1")}
+        module_class = _make_lokr_class(-1, layouts)
 
     network = LoRANetwork(
         text_encoders,

@@ -375,30 +375,62 @@ function broadcastStatus(jobName, status) {
     }
 }
 
-// Find the most recently modified state folder in a job's output directory
-function findLastStateDir(jobPath) {
-    const outputDir = path.join(jobPath, 'output');
-    if (!fs.existsSync(outputDir)) return null;
-    try {
-        const entries = fs.readdirSync(outputDir)
-            .filter(f => f.endsWith('-state'))
-            .map(f => {
-                const full = path.join(outputDir, f);
-                try {
-                    const st = fs.statSync(full);
-                    return st.isDirectory() ? { path: full, mtime: st.mtimeMs } : null;
-                } catch { return null; }
-            })
-            .filter(Boolean)
-            .sort((a, b) => b.mtime - a.mtime);
-        return entries.length > 0 ? entries[0].path : null;
-    } catch (err) {
-        return null;
+// Only consider state directories with evidence of a finished save.
+function usableState(dir) {
+    const read = name => fs.readFileSync(path.join(dir, name), 'utf8').trim();
+    const present = name => {
+        try {
+            const st = fs.statSync(path.join(dir, name));
+            return st.isFile() && st.size > 0;
+        } catch { return false; }
+    };
+    const meta = JSON.parse(read('train_state.json'));
+    if (!Number.isSafeInteger(meta.current_step) || meta.current_step < 0) return false;
+    if (fs.existsSync(path.join(dir, 'tp_state.json'))) {
+        const manifest = JSON.parse(read('tp_state.json'));
+        const size = manifest.parallel_size ?? manifest.tp_size;
+        const id = read('.parallel_save_id');
+        if (!id || id !== read('.parallel_save_complete') || !Number.isInteger(size) || size < 1) return false;
+        for (let rank = 0; rank < size; rank++) {
+            if (!fs.statSync(path.join(dir, 'rank_' + String(rank).padStart(5, '0'))).isDirectory()) return false;
+        }
+        return true;
     }
+    // Accelerate writes RNG state after model, optimizer and scheduler.
+    if (!present('random_states_0.pkl')) return false;
+    const names = fs.readdirSync(dir);
+    if (present('latest')) {
+        const tag = read('latest');
+        return !!tag && fs.statSync(path.join(dir, tag)).isDirectory();
+    }
+    const model = present('model.safetensors') || names.some(n => n.startsWith('pytorch_model_fsdp'));
+    const optimizer = names.some(n => /^optimizer(?:_?\d+)?\.bin$/.test(n) && present(n))
+        || names.some(n => n.startsWith('optimizer_') && fs.statSync(path.join(dir, n)).isDirectory());
+    return model && optimizer && present('scheduler.bin');
+}
+
+function findLastStateDir(jobPath) {
+    const output = path.join(jobPath, 'output');
+    if (!fs.existsSync(output)) return null;
+    const candidates = fs.readdirSync(output, { withFileTypes: true })
+        .filter(d => d.isDirectory() && d.name.endsWith('-state'))
+        .map(d => path.join(output, d.name))
+        .map(dir => ({ dir, time: fs.statSync(dir).mtimeMs }))
+        .sort((a, b) => b.time - a.time);
+    for (const { dir } of candidates) {
+        try {
+            if (usableState(dir)) return dir;
+        } catch { /* interrupted metadata or missing rank */ }
+        console.warn('[auto-resume] Skipping incomplete or unsupported state:', dir);
+    }
+    if (candidates.length) {
+        throw new Error('No usable state found. Select Resume manually or disable auto-resume to start fresh.');
+    }
+    return null;
 }
 
 // Build the full TOML config file for training, merging global model paths + job paths
-function buildTrainingConfig(jobName, jobPath) {
+function buildTrainingConfig(jobName, jobPath, training = true) {
     const globalConfig = getGlobalConfig();
     const configPath = path.join(jobPath, 'config.toml');
     const jobConfig = TOML.parse(fs.readFileSync(configPath, 'utf8'));
@@ -458,7 +490,7 @@ function buildTrainingConfig(jobName, jobPath) {
     }
 
     // Auto-resume: detect last state if checkbox enabled and no explicit resume set
-    if (jobConfig.network_arguments?.auto_resume_last_state && !merged.training_arguments.resume) {
+    if (training && jobConfig.network_arguments?.auto_resume_last_state && !merged.training_arguments.resume) {
         const lastState = findLastStateDir(jobPath);
         if (lastState) {
             merged.training_arguments.resume = lastState;
@@ -1208,7 +1240,9 @@ app.post('/api/jobs/:name/train/stop', async (req, res) => {
             return res.status(400).json({ error: 'Job not running' });
         }
 
-        runningJobs.delete(jobName);
+        if (job.stopping) return res.json({ success: true });
+        // Keep ownership until close, including while the process flushes checkpoints.
+        job.stopping = true;
         broadcastStatus(jobName, 'stopping');
         markQueueUserStop(jobName);
 
@@ -1349,7 +1383,7 @@ app.post('/api/jobs/:name/generate', async (req, res) => {
         }
 
         // Merged config for paths/args
-        const mergedConfig = buildTrainingConfig(jobName, jobPath);
+        const mergedConfig = buildTrainingConfig(jobName, jobPath, false);
 
         const outputDir = path.join(jobPath, 'output');
         const promptsPath = path.join(jobPath, 'sample_prompts.txt');
@@ -1629,7 +1663,9 @@ function loadQueue() {
 }
 function saveQueue() {
     try {
-        fs.writeFileSync(QUEUE_FILE, JSON.stringify(trainQueue, null, 2), 'utf8');
+        const tmp = QUEUE_FILE + '.tmp';
+        fs.writeFileSync(tmp, JSON.stringify(trainQueue, null, 2), 'utf8');
+        fs.renameSync(tmp, QUEUE_FILE);
     } catch (e) {
         console.warn('Queue: failed to save queue.json:', e.message);
     }
@@ -1941,21 +1977,21 @@ async function startTrainingJob(rawName) {
         proc.stderr.on('error', (err) => console.error(`[Train/stderr] ${err.message}`));
         logStream.on('error', (err) => console.error(`[Train/LogFile] ${err.message}`));
 
-        proc.on('close', (code) => {
-            const msg = `\n--- Training ${code === 0 ? 'completed' : 'stopped'} (exit code: ${code}) ---\n`;
-            logStream.write(msg);
-            logStream.end();
-            appendLog(Buffer.from(msg));
-            runningJobs.delete(jobName);
-            broadcastStatus(jobName, 'idle');
-            onQueueJobFinished(jobName, code);
-        });
-
+        // A failed spawn emits both error and close. Finalize only once.
+        let launchError = false;
         proc.on('error', (err) => {
+            launchError = true;
             appendLog(Buffer.from(`\nERROR: ${err.message}\n`));
+        });
+        proc.once('close', (code) => {
+            const result = launchError ? -1 : code;
+            const msg = `\n--- Training ${result === 0 ? 'completed' : 'stopped'} (exit code: ${result}) ---\n`;
+            appendLog(Buffer.from(msg));
+            logStream.end();
+            if (runningJobs.get(jobName)?.process !== proc) return;
             runningJobs.delete(jobName);
             broadcastStatus(jobName, 'idle');
-            onQueueJobFinished(jobName, -1);
+            onQueueJobFinished(jobName, result);
         });
 
         runningJobs.set(jobName, {
