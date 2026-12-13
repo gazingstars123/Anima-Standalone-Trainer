@@ -1276,7 +1276,9 @@ function renderSubsets() {
 //  Save
 // ==========================================
 async function saveJob() {
-  if (!currentJob) return;
+  if (!currentJob) return false;
+  const job = currentJob;
+  if (!validNetworkSettings()) return false;
   const config = gatherConfig();
   const dataset = gatherDataset();
   // Prevent duplicate directories
@@ -1288,22 +1290,31 @@ async function saveJob() {
     showToast(
       "Error: Duplicate Image Directories detected. Each subset must have a unique path.",
     );
-    return;
+    return false;
   }
-  // Save Config & Dataset
-  await api(`/api/jobs/${currentJob}`, {
-    method: "PUT",
-    body: { config, dataset },
-  });
-  // Save Prompts
-  await savePrompts();
+  const prompts = JSON.parse(JSON.stringify(currentPrompts));
+  const negative = $("global-negative-prompt").value;
+  const lines = prompts.filter(p => p.text && p.text.trim()).map(serializePrompt);
+  try {
+    await api(`/api/jobs/${job}`, { method: "PUT", body: { config, dataset } });
+    await api(`/api/jobs/${job}/prompts`, { method: "PUT", body: { prompts: lines } });
+  } catch (err) {
+    showToast("Save failed: " + err.message);
+    return false;
+  }
+  if (currentJob !== job) return false;
   // Update last saved state
   lastSavedConfig = JSON.parse(JSON.stringify(config));
   lastSavedDataset = JSON.parse(JSON.stringify(dataset));
-  lastSavedPrompts = JSON.parse(JSON.stringify(currentPrompts));
-  lastSavedNegativePrompt = $("global-negative-prompt").value;
+  lastSavedPrompts = prompts;
+  lastSavedNegativePrompt = negative;
   checkDirty();
+  if (isDirty) {
+    showToast("Settings changed while saving. Save again to continue.");
+    return false;
+  }
   showToast("Job saved");
+  return true;
 }
 function checkDirty() {
   if (!currentJob) return;
@@ -1464,16 +1475,13 @@ function serializePrompt(p) {
   }
   return p.skip ? `# ${line}` : line;
 }
-async function savePrompts() {
-  // Filter out prompts that have no text before saving
-  const validPrompts = currentPrompts.filter(
-    (p) => p.text && p.text.trim().length > 0,
-  );
-  const lines = validPrompts.map(serializePrompt);
-  await api(`/api/jobs/${currentJob}/prompts`, {
-    method: "PUT",
-    body: { prompts: lines },
-  });
+function validNetworkSettings() {
+  if ($("cfg-training-type").value !== "full_finetune" &&
+      $("cfg-lx-algo").value === "dora" && Number($("cfg-network-dropout").value) > 0) {
+    showToast("DoRA requires Network Dropout = 0. Use Module Dropout instead.");
+    return false;
+  }
+  return true;
 }
 function renderPrompts() {
   const list = $("prompts-list");
@@ -3522,7 +3530,7 @@ $("btn-run").addEventListener("click", async () => {
       "Sampling is enabled but no prompts are defined.\n\nContinue training without generating samples...\n\n";
   }
   // Auto-save first
-  if (isDirty) await saveJob();
+  if (!validNetworkSettings() || (isDirty && !(await saveJob()))) return;
   const result = await api(`/api/jobs/${currentJob}/train/start`, {
     method: "POST",
   });
@@ -3541,7 +3549,7 @@ $("btn-run").addEventListener("click", async () => {
 $("btn-gen-sample").addEventListener("click", async () => {
   if (!currentJob) return;
   savePromptTransientSettings();
-  if (isDirty) await saveJob();
+  if (!validNetworkSettings() || (isDirty && !(await saveJob()))) return;
   if (currentPrompts.length === 0) {
     showToast("Add sample prompts first");
     return;
@@ -3995,19 +4003,22 @@ function adCalc() {
   if (!(imgs > 0) || !(ep > 0)) { $("ad-result").value = ""; $("ad-result-info").textContent = "Uses Batch Size and Gradient Accumulation from the Dataset tab."; return null; }
   const bs = Math.max(1, safeInt($("cfg-batch-size").value, 1));
   const ga = Math.max(1, safeInt($("cfg-grad-acc").value, 1));
-  const raw = Math.ceil((imgs * ep) / (bs * ga));
+  const selected = document.querySelectorAll('input[name="gpu-select"]:checked').length;
+  const replicas = $("cfg-multigpu-mode").value === "tp_sp" ? 1 : Math.max(1, selected);
+  const effectiveBatch = bs * ga * replicas;
+  const raw = Math.ceil((imgs * ep) / effectiveBatch);
   let steps = adRound(raw, 50);
   let note = "";
   // preset limits are in images seen (batch 1); convert to optimizer steps
-  const pMin = p ? adRound(p.min / (bs * ga), 50) : 0;
-  const pMax = p ? adRound(p.max / (bs * ga), 50) : 0;
+  const pMin = p ? adRound(p.min / effectiveBatch, 50) : 0;
+  const pMax = p ? adRound(p.max / effectiveBatch, 50) : 0;
   if (p && steps < pMin) { steps = pMin; note = ` (raised to the preset minimum ${pMin})`; }
   if (p && steps > pMax) { steps = pMax; note = ` (capped at the preset maximum ${pMax} — big dataset needs fewer epochs)`; }
   const save = adRound(steps / 8, 50);
   const sample = Math.min(Math.max(250, adRound(steps / 6, 50)), adRound(steps / 4, 50));
-  const realEp = (steps * bs * ga / imgs).toFixed(1);
+  const realEp = (steps * effectiveBatch / imgs).toFixed(1);
   $("ad-result").value = `${steps} steps · save every ${save} · samples every ${sample}`;
-  $("ad-result-info").textContent = `${imgs} × ${ep} epochs ÷ (batch ${bs} × accum ${ga}) = ${raw}${note}. ≈ ${realEp} epochs in the end.`;
+  $("ad-result-info").textContent = `${imgs} × ${ep} epochs ÷ (batch ${bs} × accum ${ga} × replicas ${replicas}) = ${raw}${note}. ≈ ${realEp} epochs in the end.`;
   return { steps, save, sample };
 }
 
@@ -4079,6 +4090,9 @@ $("ad-preset-apply").addEventListener("click", adApplyPreset);
 $("ad-count").addEventListener("click", adCount);
 $("ad-fill").addEventListener("click", adFill);
 ["ad-images", "ad-epochs", "cfg-batch-size", "cfg-grad-acc"].forEach((id) => $(id).addEventListener("input", adCalc));
+document.addEventListener("change", event => {
+  if (event.target.matches('input[name="gpu-select"], #cfg-multigpu-mode')) adCalc();
+});
 ["ad-preset", "ad-known"].forEach((id) => $(id).addEventListener("change", () => {
   const p = adEff();
   if (p) { $("ad-epochs").value = p.epochs; adCalc(); }
@@ -4149,7 +4163,7 @@ async function queueCall(url, body) {
 if ($("queue-panel")) {
   $("btn-queue-add").addEventListener("click", async () => {
     if (!currentJob) return;
-    if (isDirty) await saveJob();
+    if (!validNetworkSettings() || (isDirty && !(await saveJob()))) return;
     const q = await queueCall("/api/queue/add", { name: currentJob });
     if (q) showToast(`"${currentJob}" added to the queue`);
   });
