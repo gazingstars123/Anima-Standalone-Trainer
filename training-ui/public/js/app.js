@@ -20,6 +20,7 @@ const emptyState = $("empty-state");
 const jobEditor = $("job-editor");
 const jobTitle = $("job-title");
 const consoleOutput = $("console-output");
+const trainingProgress = createTrainingProgress();
 // ==========================================
 //  API
 // ==========================================
@@ -82,6 +83,7 @@ function connectWS() {
       if (msg.job !== currentJob) return;
       if (msg.type === "log") {
         appendConsole(msg.data);
+        trainingProgress.log(msg.data);
       } else if (msg.type === "status") {
         if (msg.data === "generating") return; // Ignore generation status for Training button
         updateRunningState(msg.data === "running");
@@ -265,6 +267,7 @@ async function selectJob(name) {
   if (currentJob) savePromptTransientSettings();
   if (isDirty && !confirm("Unsaved changes. Switch anyway?")) return;
   isDirty = false;
+  trainingProgress.setRunning(false);
   currentJob = name;
   if (queueData) renderQueue(queueData);
   if (samplesPollTimer) {
@@ -322,6 +325,7 @@ async function selectJob(name) {
   }
 }
 function updateRunningState(running) {
+  trainingProgress.setRunning(Boolean(running));
   $("btn-run").classList.toggle("hidden", running);
   $("btn-stop").classList.toggle("hidden", !running);
   // Update sidebar dot
