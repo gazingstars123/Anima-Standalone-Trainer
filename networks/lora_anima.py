@@ -713,15 +713,19 @@ class _HadaWeight(torch.autograd.Function):
     def forward(ctx, w1a, w1b, w2a, w2b, scale):
         ctx.save_for_backward(w1a, w1b, w2a, w2b)
         ctx.scale = scale
-        return (w1a @ w1b) * (w2a @ w2b) * scale
+        # Only reuse fresh matmul outputs, never parameters or incoming gradients.
+        product = (w1a @ w1b).mul_(w2a @ w2b)
+        return product if scale == 1.0 else product.mul_(scale)
 
     @staticmethod
     def backward(ctx, grad_out):
         w1a, w1b, w2a, w2b = ctx.saved_tensors
-        grad_out = grad_out * ctx.scale
+        if ctx.scale != 1.0:
+            grad_out = grad_out * ctx.scale
         temp = grad_out * (w2a @ w2b)
         grad_w1a = temp @ w1b.T
         grad_w1b = w1a.T @ temp
+        del temp
         temp = grad_out * (w1a @ w1b)
         grad_w2a = temp @ w2b.T
         grad_w2b = w2a.T @ temp
@@ -781,6 +785,8 @@ class LoHaModule(torch.nn.Module):
         dx = torch.nn.functional.linear(x, w)
         if self.dropout is not None and self.training:
             dx = torch.nn.functional.dropout(dx, p=self.dropout)
+        if isinstance(self.multiplier, (int, float)) and self.multiplier == 1.0:
+            return org_forwarded + dx
         return org_forwarded + dx * self.multiplier
 
     @torch.no_grad()
