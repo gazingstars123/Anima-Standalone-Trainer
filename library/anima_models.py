@@ -241,10 +241,30 @@ def _apply_rotary_pos_emb_base(
     cos_ = torch.cos(freqs).to(t.dtype)
     sin_ = torch.sin(freqs).to(t.dtype)
 
-    rot_dim = freqs.shape[-1]
+    return _rotate_with_angles(t, cos_, sin_, interleaved)
+
+
+def _rotate_with_angles(t, cos_, sin_, interleaved=False):
+    rot_dim = cos_.shape[-1]
+    if rot_dim == t.shape[-1]:
+        return (t * cos_) + (_rotate_half(t, interleaved) * sin_)
     t, t_pass = t[..., :rot_dim], t[..., rot_dim:]
     t = (t * cos_) + (_rotate_half(t, interleaved) * sin_)
     return torch.cat((t, t_pass), dim=-1)
+
+
+def _apply_rotary_qk(q, k, freqs, tensor_format):
+    """Reuse the angle tables within one self-attention call only."""
+    if (tensor_format not in ("bshd", "sbhd") or q.shape != k.shape
+            or q.dtype != k.dtype or freqs.requires_grad):
+        return tuple(apply_rotary_pos_emb(x, freqs, tensor_format=tensor_format) for x in (q, k))
+    length = q.shape[1 if tensor_format == "bshd" else 0]
+    assert length <= freqs.shape[0], "Rotary embedding sequence is too short"
+    angles = freqs[:length]
+    if tensor_format == "bshd":
+        angles = angles.transpose(0, 1)
+    cos, sin = angles.cos().to(q.dtype), angles.sin().to(q.dtype)
+    return _rotate_with_angles(q, cos, sin), _rotate_with_angles(k, cos, sin)
 
 
 def apply_rotary_pos_emb(
@@ -447,8 +467,7 @@ class Attention(nn.Module):
         k = self.k_norm(k)
         v = self.v_norm(v)
         if self.is_selfattn and rope_emb is not None:
-            q = apply_rotary_pos_emb(q, rope_emb, tensor_format=self.qkv_format, fused=False)
-            k = apply_rotary_pos_emb(k, rope_emb, tensor_format=self.qkv_format, fused=False)
+            q, k = _apply_rotary_qk(q, k, rope_emb, self.qkv_format)
 
         return q, k, v
 

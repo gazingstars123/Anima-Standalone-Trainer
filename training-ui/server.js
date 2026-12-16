@@ -134,6 +134,72 @@ app.get('/api/architectures', (req, res) => {
     res.json(ARCH_REGISTRY);
 });
 
+// [AniDream patch] List DiT models for the per-job model picker.
+// Scans the folder of the global DiT + folders from global_config "model_scan_dirs" (one level of subfolders).
+app.get('/api/models', (req, res) => {
+    try {
+        const gc = getGlobalConfig();
+        const dirs = new Set();
+        const globalDit = toNativePath(stripQuotes(gc.model_paths?.dit_path || ''));
+        if (globalDit) dirs.add(path.dirname(globalDit));
+        for (const d of (gc.model_scan_dirs || [])) {
+            const dd = toNativePath(stripQuotes(String(d)).trim());
+            if (dd) dirs.add(dd);
+        }
+        const MIN_SIZE = 1024 * 1024 * 1024; // >1 GB: full models only, skip LoRAs
+        const files = [];
+        const seen = new Set();
+        const scan = (dir, depth) => {
+            let entries = [];
+            try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+            for (const e of entries) {
+                const full = path.join(dir, e.name);
+                if (e.isDirectory() && depth > 0) { scan(full, depth - 1); continue; }
+                if (!e.isFile() || !e.name.toLowerCase().endsWith('.safetensors')) continue;
+                let size = 0;
+                try { size = fs.statSync(full).size; } catch { continue; }
+                if (size < MIN_SIZE || seen.has(full.toLowerCase())) continue;
+                seen.add(full.toLowerCase());
+                files.push({ path: full, name: e.name, size_gb: +(size / 1073741824).toFixed(2) });
+            }
+        };
+        for (const d of dirs) scan(d, 1);
+        files.sort((a, b) => a.name.localeCompare(b.name));
+        res.json({ global_dit: globalDit, dirs: [...dirs], files });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+// [AniDream patch] count images (and captions) in dataset folders for the steps calculator
+app.post('/api/count-images', (req, res) => {
+    const IMG = new Set(['.png', '.jpg', '.jpeg', '.webp', '.bmp', '.jxl', '.avif']);
+    const out = [];
+    for (const raw of (req.body?.dirs || [])) {
+        const dir = toNativePath(stripQuotes(String(raw || '')).trim());
+        const r = { dir, images: 0, captions: 0, error: null };
+        if (!dir) { r.error = 'empty path'; out.push(r); continue; }
+        try {
+            const names = fs.readdirSync(dir);
+            const normalize = name => process.platform === 'win32' ? name.toLowerCase() : name;
+            const captions = new Set(names.map(normalize));
+            const extension = String(req.body.caption_extension || '.txt');
+            const suffix = extension.startsWith('.') ? extension : '.' + extension;
+            for (const n of names) {
+                const ext = path.extname(n).toLowerCase();
+                if (!IMG.has(ext)) continue;
+                r.images++;
+                const stem = n.slice(0, n.length - ext.length);
+                const parts = stem.split("_");
+                if (captions.has(normalize(stem + suffix)) ||
+                    (parts.length >= 5 && captions.has(normalize(parts.slice(0, -4).join("_") + suffix)))) r.captions++;
+            }
+        } catch (e) { r.error = e.code === 'ENOENT' ? 'folder not found' : e.message; }
+        out.push(r);
+    }
+    res.json({ results: out });
+});
+
 app.get('/api/gpu/activity', (req, res) => {
     const activity = {};
 
@@ -314,30 +380,70 @@ function broadcastStatus(jobName, status) {
     }
 }
 
-// Find the most recently modified state folder in a job's output directory
-function findLastStateDir(jobPath) {
-    const outputDir = path.join(jobPath, 'output');
-    if (!fs.existsSync(outputDir)) return null;
-    try {
-        const entries = fs.readdirSync(outputDir)
-            .filter(f => f.endsWith('-state'))
-            .map(f => {
-                const full = path.join(outputDir, f);
-                try {
-                    const st = fs.statSync(full);
-                    return st.isDirectory() ? { path: full, mtime: st.mtimeMs } : null;
-                } catch { return null; }
-            })
-            .filter(Boolean)
-            .sort((a, b) => b.mtime - a.mtime);
-        return entries.length > 0 ? entries[0].path : null;
-    } catch (err) {
-        return null;
+// Only consider state directories with evidence of a finished save.
+function usableState(dir, luminaFull = false) {
+    const read = name => fs.readFileSync(path.join(dir, name), 'utf8').trim();
+    const present = name => {
+        try {
+            const st = fs.statSync(path.join(dir, name));
+            return st.isFile() && st.size > 0;
+        } catch { return false; }
+    };
+    if (!luminaFull || fs.existsSync(path.join(dir, 'train_state.json')) || fs.existsSync(path.join(dir, 'tp_state.json'))) {
+        const meta = JSON.parse(read('train_state.json'));
+        if (!Number.isSafeInteger(meta.current_step) || meta.current_step < 0) return false;
     }
+    if (fs.existsSync(path.join(dir, 'tp_state.json'))) {
+        const manifest = JSON.parse(read('tp_state.json'));
+        const size = manifest.parallel_size ?? manifest.tp_size;
+        const id = read('.parallel_save_id');
+        if (!id || id !== read('.parallel_save_complete') || !Number.isInteger(size) || size < 1) return false;
+        for (let rank = 0; rank < size; rank++) {
+            if (!fs.statSync(path.join(dir, 'rank_' + String(rank).padStart(5, '0'))).isDirectory()) return false;
+        }
+        return true;
+    }
+    // Accelerate writes RNG state after model, optimizer and scheduler.
+    if (!present('random_states_0.pkl')) return false;
+    const names = fs.readdirSync(dir);
+    if (present('latest')) {
+        const tag = read('latest');
+        return !!tag && fs.statSync(path.join(dir, tag)).isDirectory();
+    }
+    const model = present('model.safetensors') || names.some(n => n.startsWith('pytorch_model_fsdp'));
+    const optimizer = names.some(n => /^optimizer(?:_?\d+)?\.bin$/.test(n) && present(n))
+        || names.some(n => n.startsWith('optimizer_') && fs.statSync(path.join(dir, n)).isDirectory());
+    return model && optimizer && present('scheduler.bin');
+}
+
+function findLastStateDir(jobPath, strict = true) {
+    const config = path.join(jobPath, 'config.toml');
+    let luminaFull = false;
+    if (fs.existsSync(config)) {
+        const job = TOML.parse(fs.readFileSync(config, 'utf8'));
+        luminaFull = !job.network_arguments?.network_module && getArchForJob(job).id === 'lumina';
+    }
+    const output = path.join(jobPath, 'output');
+    if (!fs.existsSync(output)) return null;
+    const candidates = fs.readdirSync(output, { withFileTypes: true })
+        .filter(d => d.isDirectory() && d.name.endsWith('-state'))
+        .map(d => path.join(output, d.name))
+        .map(dir => ({ dir, time: fs.statSync(dir).mtimeMs }))
+        .sort((a, b) => b.time - a.time);
+    for (const { dir } of candidates) {
+        try {
+            if (usableState(dir, luminaFull)) return dir;
+        } catch { /* interrupted metadata or missing rank */ }
+        console.warn('[auto-resume] Skipping incomplete or unsupported state:', dir);
+    }
+    if (strict && candidates.length) {
+        throw new Error('No usable state found. Select Resume manually or disable auto-resume to start fresh.');
+    }
+    return null;
 }
 
 // Build the full TOML config file for training, merging global model paths + job paths
-function buildTrainingConfig(jobName, jobPath) {
+function buildTrainingConfig(jobName, jobPath, training = true) {
     const globalConfig = getGlobalConfig();
     const configPath = path.join(jobPath, 'config.toml');
     const jobConfig = TOML.parse(fs.readFileSync(configPath, 'utf8'));
@@ -355,6 +461,16 @@ function buildTrainingConfig(jobName, jobPath) {
 
     // Model arguments from global config, mapped through registry
     merged.model_arguments = buildModelArgs(arch, globalConfig);
+
+    // [AniDream patch] Per-job DiT override: if the job has its own model, use it instead of the global one
+    const ditOverride = toNativePath(stripQuotes(jobConfig.model_override?.dit_path || '').trim());
+    if (ditOverride) {
+        if (!fs.existsSync(ditOverride)) {
+            throw new Error(`Job model not found: ${ditOverride}. Fix the "Base Model" field on the Network tab or clear it to use the global model.`);
+        }
+        merged.model_arguments.dit_path = ditOverride;
+        console.log(`[model-override] ${jobName}: using DiT ${ditOverride}`);
+    }
 
     // Dataset arguments
     merged.dataset_arguments = {
@@ -387,7 +503,7 @@ function buildTrainingConfig(jobName, jobPath) {
     }
 
     // Auto-resume: detect last state if checkbox enabled and no explicit resume set
-    if (jobConfig.network_arguments?.auto_resume_last_state && !merged.training_arguments.resume) {
+    if (training && jobConfig.network_arguments?.auto_resume_last_state && !merged.training_arguments.resume) {
         const lastState = findLastStateDir(jobPath);
         if (lastState) {
             merged.training_arguments.resume = lastState;
@@ -415,6 +531,11 @@ function buildTrainingConfig(jobName, jobPath) {
                 }
             }
         }
+    }
+
+    // [AniDream patch] 0 = save only the final model (sd-scripts would do x % 0)
+    for (const k of ['save_every_n_steps', 'save_every_n_epochs']) {
+        if (Number(merged.training_arguments[k]) === 0) delete merged.training_arguments[k];
     }
 
     delete merged.training_arguments.sample_every_n_epochs;
@@ -1132,8 +1253,11 @@ app.post('/api/jobs/:name/train/stop', async (req, res) => {
             return res.status(400).json({ error: 'Job not running' });
         }
 
-        runningJobs.delete(jobName);
+        if (job.stopping) return res.json({ success: true });
+        // Keep ownership until close, including while the process flushes checkpoints.
+        job.stopping = true;
         broadcastStatus(jobName, 'stopping');
+        markQueueUserStop(jobName);
 
         if (job.pid) {
             killProcess(job.pid, 8000).catch(() => {});
@@ -1187,6 +1311,76 @@ app.get('/api/jobs/:name/checkpoints', (req, res) => {
     }
 });
 
+// [AniDream patch] Disk usage of a job's output folder
+function dirSize(p) {
+    let total = 0;
+    try {
+        for (const e of fs.readdirSync(p, { withFileTypes: true })) {
+            const full = path.join(p, e.name);
+            if (e.isDirectory()) total += dirSize(full);
+            else { try { total += fs.statSync(full).size; } catch {} }
+        }
+    } catch {}
+    return total;
+}
+function listJobStorage(jobPath) {
+    const outputDir = path.join(jobPath, 'output');
+    const res = { checkpoints: [], states: [], samples_bytes: 0, latest_state: null };
+    if (!fs.existsSync(outputDir)) return res;
+    for (const e of fs.readdirSync(outputDir, { withFileTypes: true })) {
+        const full = path.join(outputDir, e.name);
+        let st; try { st = fs.statSync(full); } catch { continue; }
+        if (e.isFile() && /\.(?:safetensors|ckpt)$/i.test(e.name)) {
+            const m = e.name.match(/-step(\d+)\.(?:safetensors|ckpt)$/i) || e.name.match(/-(\d{6})\.(?:safetensors|ckpt)$/i);
+            res.checkpoints.push({ name: e.name, bytes: st.size, mtime: st.mtimeMs, step: m ? parseInt(m[1]) : null });
+        } else if (e.isDirectory() && e.name.endsWith('-state')) {
+            res.states.push({ name: e.name, bytes: dirSize(full), mtime: st.mtimeMs });
+        } else if (e.isDirectory() && e.name === 'sample') {
+            res.samples_bytes = dirSize(full);
+        }
+    }
+    res.checkpoints.sort((a, b) => (a.step ?? Infinity) - (b.step ?? Infinity) || a.mtime - b.mtime);
+    res.states.sort((a, b) => b.mtime - a.mtime);
+    const last = findLastStateDir(jobPath, false);
+    res.latest_state = last ? path.basename(last) : null;
+    return res;
+}
+app.get('/api/jobs/:name/storage', (req, res) => {
+    try {
+        res.json(listJobStorage(getJobPath(req.params.name)));
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+app.post('/api/jobs/:name/cleanup', (req, res) => {
+    try {
+        const jobName = sanitizeName(req.params.name);
+        if (runningJobs.has(jobName)) return res.status(400).json({ error: 'Stop the job before cleaning up.' });
+        const jobPath = getJobPath(jobName);
+        const outputDir = path.join(jobPath, 'output');
+        const info = listJobStorage(jobPath);
+        const knownCk = new Set(info.checkpoints.map(c => c.name));
+        const knownSt = new Set(info.states.map(s => s.name));
+        const delFiles = (req.body.delete_checkpoints || []).filter(n => knownCk.has(n));
+        let delStates = (req.body.delete_states || []).filter(n => knownSt.has(n));
+        if (!req.body.allow_latest_state && info.latest_state) delStates = delStates.filter(n => n !== info.latest_state);
+        let freed = 0; const done = []; const failed = [];
+        for (const n of delFiles) {
+            const full = path.join(outputDir, n);
+            try { const sz = fs.statSync(full).size; fs.unlinkSync(full); freed += sz; done.push(n); }
+            catch (e) { failed.push(`${n}: ${e.message}`); }
+        }
+        for (const n of delStates) {
+            const full = path.join(outputDir, n);
+            try { const sz = dirSize(full); fs.rmSync(full, { recursive: true }); freed += sz; done.push(n); }
+            catch (e) { failed.push(`${n}: ${e.message}`); }
+        }
+        res.json({ success: true, deleted: done, failed, freed_bytes: freed });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
 app.post('/api/jobs/:name/generate', async (req, res) => {
     try {
         const jobName = sanitizeName(req.params.name);
@@ -1202,7 +1396,7 @@ app.post('/api/jobs/:name/generate', async (req, res) => {
         }
 
         // Merged config for paths/args
-        const mergedConfig = buildTrainingConfig(jobName, jobPath);
+        const mergedConfig = buildTrainingConfig(jobName, jobPath, false);
 
         const outputDir = path.join(jobPath, 'output');
         const promptsPath = path.join(jobPath, 'sample_prompts.txt');
@@ -1458,17 +1652,177 @@ app.post('/api/jobs/:name/generate', async (req, res) => {
 
 // --- Training Control ---
 
-app.post('/api/jobs/:name/train/start', async (req, res) => {
+// --- Training Queue (AniDream patch) ---
+// Jobs added here start one after another: when the current training ends,
+// the next queued job starts automatically. State survives UI restarts.
+const QUEUE_FILE = path.join(__dirname, 'queue.json');
+let trainQueue = { items: [], active: false, stopOnError: false, current: null, lastError: '', history: [] };
+let queueUserStopped = new Set();
+let queueTimer = null;
+
+function loadQueue() {
     try {
-        const jobName = sanitizeName(req.params.name);
+        if (fs.existsSync(QUEUE_FILE)) {
+            const q = JSON.parse(fs.readFileSync(QUEUE_FILE, 'utf8'));
+            trainQueue = Object.assign(trainQueue, q);
+            // A job that was "current" when the UI closed is not running any more.
+            if (trainQueue.current && !runningJobs.has(trainQueue.current)) trainQueue.current = null;
+            // Never auto-resume after a restart: the user presses Start again.
+            trainQueue.active = false;
+        }
+    } catch (e) {
+        console.warn('Queue: failed to load queue.json:', e.message);
+    }
+}
+function saveQueue() {
+    try {
+        const tmp = QUEUE_FILE + '.tmp';
+        fs.writeFileSync(tmp, JSON.stringify(trainQueue, null, 2), 'utf8');
+        fs.renameSync(tmp, QUEUE_FILE);
+    } catch (e) {
+        console.warn('Queue: failed to save queue.json:', e.message);
+    }
+}
+function queueLog(text) {
+    const line = `[${new Date().toLocaleString()}] ${text}`;
+    console.log('Queue: ' + text);
+    trainQueue.history.unshift(line);
+    if (trainQueue.history.length > 30) trainQueue.history.length = 30;
+}
+function isAnyTrainingRunning() {
+    for (const [, job] of runningJobs) {
+        if (job.type === 'training') return true;
+    }
+    return false;
+}
+function scheduleQueue(delayMs) {
+    if (queueTimer) clearTimeout(queueTimer);
+    queueTimer = setTimeout(() => { queueTimer = null; processQueue(); }, delayMs);
+}
+async function processQueue() {
+    if (!trainQueue.active || trainQueue.current) return;
+    if (isAnyTrainingRunning()) return;          // something started by hand: wait for it
+    while (trainQueue.items.length) {
+        const next = trainQueue.items.shift();
+        if (!fs.existsSync(path.join(getJobPath(next), 'config.toml'))) {
+            queueLog(`skipped "${next}": job not found`);
+            continue;
+        }
+        trainQueue.current = next;
+        saveQueue();
+        const r = await startTrainingJob(next);
+        if (r.status === 200) {
+            queueLog(`started "${next}"`);
+            saveQueue();
+            return;
+        }
+        trainQueue.current = null;
+        trainQueue.lastError = `"${next}": ${r.body && r.body.error}`;
+        queueLog(`failed to start ${trainQueue.lastError}`);
+        if (trainQueue.stopOnError) {
+            trainQueue.active = false;
+            saveQueue();
+            return;
+        }
+    }
+    if (trainQueue.active) queueLog('queue finished');
+    trainQueue.active = false;
+    saveQueue();
+}
+function markQueueUserStop(jobName) {
+    if (trainQueue.current === jobName) queueUserStopped.add(jobName);
+}
+function onQueueJobFinished(jobName, code) {
+    if (trainQueue.current !== jobName) {
+        // A job started by hand finished: the queue may have been waiting for it.
+        if (trainQueue.active) scheduleQueue(5000);
+        return;
+    }
+    trainQueue.current = null;
+    if (queueUserStopped.has(jobName)) {
+        queueUserStopped.delete(jobName);
+        trainQueue.active = false;
+        queueLog(`"${jobName}" stopped by user, queue paused`);
+    } else if (code !== 0) {
+        trainQueue.lastError = `"${jobName}" exited with code ${code}`;
+        queueLog(`${trainQueue.lastError}`);
+        if (trainQueue.stopOnError) {
+            trainQueue.active = false;
+            queueLog('queue paused (stop on error)');
+        }
+    } else {
+        queueLog(`finished "${jobName}"`);
+    }
+    saveQueue();
+    // Give the GPU a few seconds to release memory before the next run.
+    if (trainQueue.active) scheduleQueue(8000);
+}
+function queueState() {
+    return Object.assign({}, trainQueue, { trainingRunning: isAnyTrainingRunning() });
+}
+
+app.get('/api/queue', (req, res) => res.json(queueState()));
+app.post('/api/queue/add', (req, res) => {
+    const name = sanitizeName(String((req.body && req.body.name) || ''));
+    if (!fs.existsSync(path.join(getJobPath(name), 'config.toml'))) return res.status(404).json({ error: 'Job not found' });
+    if (trainQueue.items.includes(name) || trainQueue.current === name) return res.status(400).json({ error: 'Job is already in the queue' });
+    trainQueue.items.push(name);
+    saveQueue();
+    res.json(queueState());
+});
+app.post('/api/queue/remove', (req, res) => {
+    const name = sanitizeName(String((req.body && req.body.name) || ''));
+    trainQueue.items = trainQueue.items.filter(n => n !== name);
+    saveQueue();
+    res.json(queueState());
+});
+app.post('/api/queue/move', (req, res) => {
+    const name = sanitizeName(String((req.body && req.body.name) || ''));
+    const dir = Number(req.body && req.body.dir) < 0 ? -1 : 1;
+    const i = trainQueue.items.indexOf(name), j = i + dir;
+    if (i >= 0 && j >= 0 && j < trainQueue.items.length) {
+        [trainQueue.items[i], trainQueue.items[j]] = [trainQueue.items[j], trainQueue.items[i]];
+        saveQueue();
+    }
+    res.json(queueState());
+});
+app.post('/api/queue/clear', (req, res) => {
+    trainQueue.items = [];
+    saveQueue();
+    res.json(queueState());
+});
+app.post('/api/queue/start', async (req, res) => {
+    trainQueue.active = true;
+    trainQueue.lastError = '';
+    queueLog(isAnyTrainingRunning() ? 'queue armed, waiting for the current training' : 'queue started');
+    saveQueue();
+    await processQueue();
+    res.json(queueState());
+});
+app.post('/api/queue/pause', (req, res) => {
+    trainQueue.active = false;
+    queueLog('queue paused (current training keeps running)');
+    saveQueue();
+    res.json(queueState());
+});
+app.post('/api/queue/options', (req, res) => {
+    if (req.body && typeof req.body.stopOnError === 'boolean') trainQueue.stopOnError = req.body.stopOnError;
+    saveQueue();
+    res.json(queueState());
+});
+loadQueue();
+
+async function startTrainingJob(rawName) {
+    try {
+        const jobName = sanitizeName(rawName);
         const jobPath = getJobPath(jobName);
         const configPath = path.join(jobPath, 'config.toml');
 
         if (!fs.existsSync(configPath)) {
-            return res.status(404).json({ error: 'Job not found' });
+            return { status: 404, body: { error: 'Job not found' } };
         }
         if (runningJobs.has(jobName)) {
-            return res.status(400).json({ error: 'Job already running' });
+            return { status: 400, body: { error: 'Job already running' } };
         }
 
         // Auto-kill persistent gen server to free VRAM
@@ -1563,7 +1917,7 @@ app.post('/api/jobs/:name/train/start', async (req, res) => {
         }
 
         const launch = buildLaunchConfig(currentGpuIds, mergedConfig, mergedConfigPath, jobArch);
-        if (launch.error) return res.status(400).json({ error: launch.error });
+        if (launch.error) return { status: 400, body: { error: launch.error } };
         const { gpuEnv, accelerateFlags, tpTrainCmd } = launch;
 
         const resolvedMode = mergedConfig.training_arguments?.multigpu_mode
@@ -1571,10 +1925,10 @@ app.post('/api/jobs/:name/train/start', async (req, res) => {
 
         if (mergedConfig.training_arguments?.use_muon) {
             if (hasNetwork) {
-                return res.status(400).json({ error: 'Muon optimizer is only supported for full finetuning, not for LoRA training.' });
+                return { status: 400, body: { error: 'Muon optimizer is only supported for full finetuning, not for LoRA training.' } };
             }
             if (resolvedMode === 'deepspeed') {
-                return res.status(400).json({ error: 'Muon is incompatible with DeepSpeed.' });
+                return { status: 400, body: { error: 'Muon is incompatible with DeepSpeed.' } };
             }
         }
 
@@ -1636,19 +1990,21 @@ app.post('/api/jobs/:name/train/start', async (req, res) => {
         proc.stderr.on('error', (err) => console.error(`[Train/stderr] ${err.message}`));
         logStream.on('error', (err) => console.error(`[Train/LogFile] ${err.message}`));
 
-        proc.on('close', (code) => {
-            const msg = `\n--- Training ${code === 0 ? 'completed' : 'stopped'} (exit code: ${code}) ---\n`;
-            logStream.write(msg);
-            logStream.end();
-            appendLog(Buffer.from(msg));
-            runningJobs.delete(jobName);
-            broadcastStatus(jobName, 'idle');
-        });
-
+        // A failed spawn emits both error and close. Finalize only once.
+        let launchError = false;
         proc.on('error', (err) => {
+            launchError = true;
             appendLog(Buffer.from(`\nERROR: ${err.message}\n`));
+        });
+        proc.once('close', (code) => {
+            const result = launchError ? -1 : code;
+            const msg = `\n--- Training ${result === 0 ? 'completed' : 'stopped'} (exit code: ${result}) ---\n`;
+            appendLog(Buffer.from(msg));
+            logStream.end();
+            if (runningJobs.get(jobName)?.process !== proc) return;
             runningJobs.delete(jobName);
             broadcastStatus(jobName, 'idle');
+            onQueueJobFinished(jobName, result);
         });
 
         runningJobs.set(jobName, {
@@ -1661,10 +2017,15 @@ app.post('/api/jobs/:name/train/start', async (req, res) => {
         });
 
         broadcastStatus(jobName, 'running');
-        res.json({ success: true, pid: proc.pid });
+        return { status: 200, body: { success: true, pid: proc.pid } };
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        return { status: 500, body: { error: err.message } };
     }
+}
+
+app.post('/api/jobs/:name/train/start', async (req, res) => {
+    const r = await startTrainingJob(req.params.name);
+    res.status(r.status).json(r.body);
 });
 
 

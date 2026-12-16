@@ -20,6 +20,7 @@ const emptyState = $("empty-state");
 const jobEditor = $("job-editor");
 const jobTitle = $("job-title");
 const consoleOutput = $("console-output");
+const trainingProgress = createTrainingProgress();
 // ==========================================
 //  API
 // ==========================================
@@ -67,6 +68,7 @@ function connectWS() {
   const proto = location.protocol === "https:" ? "wss" : "ws";
   ws = new WebSocket(`${proto}://${location.host}`);
   ws.onopen = () => {
+    trainingProgress.setRunning(false); // reset before status and buffered log replay
     if (currentJob) {
       ws.send(JSON.stringify({ type: "subscribe", job: currentJob }));
     }
@@ -82,6 +84,7 @@ function connectWS() {
       if (msg.job !== currentJob) return;
       if (msg.type === "log") {
         appendConsole(msg.data);
+        trainingProgress.log(msg.data);
       } else if (msg.type === "status") {
         if (msg.data === "generating") return; // Ignore generation status for Training button
         updateRunningState(msg.data === "running");
@@ -265,7 +268,11 @@ async function selectJob(name) {
   if (currentJob) savePromptTransientSettings();
   if (isDirty && !confirm("Unsaved changes. Switch anyway?")) return;
   isDirty = false;
+  trainingProgress.setRunning(false);
   currentJob = name;
+  clearStorage();
+  resetImageCount();
+  if (queueData) renderQueue(queueData);
   if (samplesPollTimer) {
     clearInterval(samplesPollTimer);
     samplesPollTimer = null;
@@ -309,6 +316,7 @@ async function selectJob(name) {
     // Load samples
     loadSamples();
     loadCheckpoints();
+    loadStorage(); // [AniDream patch]
     loadPromptTransientSettings();
   } catch (err) {
     console.error(`Failed to load job "${name}":`, err);
@@ -320,6 +328,7 @@ async function selectJob(name) {
   }
 }
 function updateRunningState(running) {
+  trainingProgress.setRunning(Boolean(running));
   $("btn-run").classList.toggle("hidden", running);
   $("btn-stop").classList.toggle("hidden", !running);
   // Update sidebar dot
@@ -337,9 +346,12 @@ function populateConfig(config) {
   const t = config.training_arguments || {};
   const n = config.network_arguments || {};
   const a = config.anima_arguments || {};
+  // [AniDream patch] per-job model
+  $("cfg-dit-override").value = config.model_override?.dit_path || "";
+  updateDitOverrideHint();
   // Training
   $("cfg-learning-rate").value = t.learning_rate || "5e-5";
-  $("cfg-text-encoder-lr").value = t.text_encoder_lr || "5e-5";
+  $("cfg-text-encoder-lr").value = t.text_encoder_lr ?? "5e-5"; // [AniDream patch] ?? keeps 0
   if (t.use_muon) {
     $("cfg-optimizer").value = "Muon";
   } else {
@@ -350,6 +362,7 @@ function populateConfig(config) {
   $("cfg-lr-scheduler-cycles").value = t.lr_scheduler_num_cycles ?? 1;
   $("cfg-lr-min-ratio").value = t.lr_scheduler_min_lr_ratio ?? 0;
   $("cfg-seed").value = t.seed ?? 42;
+  $("cfg-max-grad-norm").value = t.max_grad_norm ?? 1; // [AniDream patch]
   // Extract weight decay
   let wdValue = "0";
   let decoupleValue = true;
@@ -563,7 +576,31 @@ function populateConfig(config) {
   $("cfg-resume").value = n.resume || "";
   $("cfg-resume").disabled = $("cfg-auto-resume").checked;
   $("cfg-network-dropout").value = n.network_dropout ?? 0;
-  $("cfg-network-args").value = (n.network_args || []).join(" ");
+  // [AniDream patch] split network_args into structured fields + free text
+  {
+    const rest = [];
+    const kv = {};
+    for (const tok of n.network_args || []) {
+      const i = String(tok).indexOf("=");
+      const k = i > 0 ? String(tok).slice(0, i) : "";
+      if (k && LX_KEYS.includes(k)) kv[k] = String(tok).slice(i + 1);
+      else rest.push(tok);
+    }
+    $("cfg-lx-blocks").value = kv.train_block_indices ?? "";
+    $("cfg-lx-self-dim").value = kv.self_attn_dim ?? "";
+    $("cfg-lx-cross-dim").value = kv.cross_attn_dim ?? "";
+    $("cfg-lx-mlp-dim").value = kv.mlp_dim ?? "";
+    $("cfg-lx-mod-dim").value = kv.mod_dim ?? "";
+  $("cfg-lx-loraplus").value = kv.loraplus_lr_ratio ?? "";
+  if (kv.loraplus_unet_lr_ratio != null) rest.push("loraplus_unet_lr_ratio=" + kv.loraplus_unet_lr_ratio);
+    $("cfg-lx-rank-dropout").value = kv.rank_dropout ?? "";
+    $("cfg-lx-module-dropout").value = kv.module_dropout ?? "";
+    $("cfg-lx-llm-adapter").checked = String(kv.train_llm_adapter ?? "") === "True";
+    { const al = (kv.algo ?? "").toLowerCase(); $("cfg-lx-algo").value = ["lokr", "loha", "dora"].includes(al) ? al : ""; }
+    $("cfg-lx-factor").value = kv.factor ?? "";
+    $("cfg-network-args").value = rest.join(" ");
+  }
+  $("cfg-fp8-base").checked = trainingType === "lora" && !!t.fp8_base;
   // HuggingFace
   const hfEnabled = !!t.huggingface_repo_id;
   $("cfg-hf-enable").checked = hfEnabled;
@@ -776,11 +813,12 @@ function gatherConfig() {
       save_precision: $("cfg-save-precision").value || undefined,
       max_data_loader_n_workers: safeInt($("cfg-workers").value),
       gradient_accumulation_steps: safeInt($("cfg-grad-acc").value),
-      max_grad_norm: 1.0,
+      max_grad_norm: safeFloat($("cfg-max-grad-norm").value, 1.0), // [AniDream patch]
       gradient_checkpointing: $("cfg-gradient-checkpointing").checked,
       flash_attn: $("cfg-flash-attn").checked,
       torch_compile: $("cfg-torch-compile").checked,
       lowram: $("cfg-lowram").checked,
+      ...($("cfg-training-type").value === "lora" && $("cfg-fp8-base").checked && { fp8_base: true }), // [AniDream patch]
       blocks_to_swap: safeInt($("cfg-blocks-to-swap").value),
       ...($("cfg-activation-offload").value === "cpu" && {
         cpu_offload_checkpointing: true,
@@ -925,14 +963,12 @@ function gatherConfig() {
       : {
           network_module: $("cfg-network-module").value,
           network_dim: safeInt($("cfg-network-dim").value),
-          network_alpha: safeInt($("cfg-network-alpha").value),
+          network_alpha: safeFloat($("cfg-network-alpha").value),
           network_train_unet_only: $("cfg-unet-only").checked,
           ...(safeFloat($("cfg-network-dropout").value) > 0 && {
             network_dropout: safeFloat($("cfg-network-dropout").value),
           }),
-          ...($("cfg-network-args").value.trim() && {
-            network_args: $("cfg-network-args").value.trim().split(/\s+/),
-          }),
+          ...(gatherNetworkArgs().length && { network_args: gatherNetworkArgs() }), // [AniDream patch]
           ...($("cfg-network-weights").value && {
             network_weights: $("cfg-network-weights").value,
           }),
@@ -949,8 +985,74 @@ function gatherConfig() {
     )
       .map((cb) => cb.value)
       .join(","),
+    // [AniDream patch] per-job model (empty = global)
+    model_override: {
+      dit_path: $("cfg-dit-override").value.trim().replace(/^["']|["']$/g, ""),
+    },
   };
   return config;
+}
+
+// [AniDream patch] per-job model picker
+let ditModelList = { global_dit: "", files: [] };
+async function loadDitModels() {
+  try {
+    ditModelList = await api("/api/models");
+    const dl = $("dit-model-list");
+    dl.innerHTML = "";
+    for (const f of ditModelList.files) {
+      const opt = document.createElement("option");
+      opt.value = f.path;
+      opt.label = `${f.name}  (${f.size_gb} GB)`;
+      dl.appendChild(opt);
+    }
+  } catch (err) {
+    console.warn("Failed to load model list:", err);
+  }
+  updateDitOverrideHint();
+}
+function updateDitOverrideHint() {
+  const hint = $("dit-override-hint");
+  const inp = $("cfg-dit-override");
+  if (!hint || !inp) return;
+  const g = ditModelList.global_dit || "(not set)";
+  inp.placeholder = `(global) ${g.split(/[\\/]/).pop()}`;
+  hint.textContent = inp.value.trim()
+    ? "This job uses its own model. Clear the field to go back to the global one."
+    : `Uses the global DiT: ${g}`;
+}
+$("btn-refresh-models").addEventListener("click", loadDitModels);
+$("cfg-dit-override").addEventListener("input", updateDitOverrideHint);
+loadDitModels();
+// [AniDream patch]
+const LX_KEYS = ["train_block_indices", "self_attn_dim", "cross_attn_dim", "mlp_dim", "mod_dim",
+  "loraplus_lr_ratio", "loraplus_unet_lr_ratio", "rank_dropout", "module_dropout", "train_llm_adapter",
+  "algo", "factor"];
+function gatherNetworkArgs() {
+  const out = [];
+  const add = (k, v) => { if (v !== "" && v !== null && v !== undefined) out.push(`${k}=${v}`); };
+  const blocks = $("cfg-lx-blocks").value.replace(/\s+/g, "");
+  if (blocks && blocks.toLowerCase() !== "all") add("train_block_indices", blocks);
+  add("self_attn_dim", $("cfg-lx-self-dim").value.trim());
+  add("cross_attn_dim", $("cfg-lx-cross-dim").value.trim());
+  add("mlp_dim", $("cfg-lx-mlp-dim").value.trim());
+  add("mod_dim", $("cfg-lx-mod-dim").value.trim());
+  const lp = $("cfg-lx-loraplus").value.trim();
+  if (lp && Number(lp) > 0) add("loraplus_lr_ratio", lp);
+  const rd = $("cfg-lx-rank-dropout").value.trim();
+  if (rd && Number(rd) !== 0) add("rank_dropout", rd);
+  const md = $("cfg-lx-module-dropout").value.trim();
+  if (md && Number(md) > 0) add("module_dropout", md);
+  if ($("cfg-lx-llm-adapter").checked) add("train_llm_adapter", "True");
+  const algo = $("cfg-lx-algo").value;
+  if (algo) add("algo", algo);
+  if (algo === "lokr") add("factor", $("cfg-lx-factor").value.trim());
+  const setKeys = new Set(out.map((s) => s.split("=")[0]));
+  for (const tok of $("cfg-network-args").value.trim().split(/\s+/).filter(Boolean)) {
+    const k = tok.split("=")[0];
+    if (!setKeys.has(k)) out.push(tok);
+  }
+  return out;
 }
 function gatherDataset() {
   const res = safeInt($("cfg-resolution").value);
@@ -1182,7 +1284,9 @@ function renderSubsets() {
 //  Save
 // ==========================================
 async function saveJob() {
-  if (!currentJob) return;
+  if (!currentJob) return false;
+  const job = currentJob;
+  if (!validNetworkSettings()) return false;
   const config = gatherConfig();
   const dataset = gatherDataset();
   // Prevent duplicate directories
@@ -1194,22 +1298,41 @@ async function saveJob() {
     showToast(
       "Error: Duplicate Image Directories detected. Each subset must have a unique path.",
     );
-    return;
+    return false;
   }
-  // Save Config & Dataset
-  await api(`/api/jobs/${currentJob}`, {
-    method: "PUT",
-    body: { config, dataset },
-  });
-  // Save Prompts
-  await savePrompts();
+  const prompts = JSON.parse(JSON.stringify(currentPrompts));
+  const negative = $("global-negative-prompt").value;
+  const lines = prompts.filter(p => p.text && p.text.trim()).map(serializePrompt);
+  const pending = saveJob.pending ??= new Map();
+  const previous = pending.get(job);
+  const write = async () => {
+    await api(`/api/jobs/${job}`, { method: "PUT", body: { config, dataset } });
+    await api(`/api/jobs/${job}/prompts`, { method: "PUT", body: { prompts: lines } });
+  };
+  const task = previous ? previous.then(write, write) : write();
+  pending.set(job, task);
+  try {
+    await task;
+    if (pending.get(job) !== task) return false;
+  } catch (err) {
+    showToast("Save failed: " + err.message);
+    return false;
+  } finally {
+    if (pending.get(job) === task) pending.delete(job);
+  }
+  if (currentJob !== job) return false;
   // Update last saved state
   lastSavedConfig = JSON.parse(JSON.stringify(config));
   lastSavedDataset = JSON.parse(JSON.stringify(dataset));
-  lastSavedPrompts = JSON.parse(JSON.stringify(currentPrompts));
-  lastSavedNegativePrompt = $("global-negative-prompt").value;
+  lastSavedPrompts = prompts;
+  lastSavedNegativePrompt = negative;
   checkDirty();
+  if (isDirty) {
+    showToast("Settings changed while saving. Save again to continue.");
+    return false;
+  }
   showToast("Job saved");
+  return true;
 }
 function checkDirty() {
   if (!currentJob) return;
@@ -1261,6 +1384,8 @@ $("cfg-step-profile").addEventListener("change", (e) => {
 // Show/hide LoRA-specific fields based on training type
 function updateTrainingTypeUI(type) {
   const isLora = type === "lora";
+  $("cfg-fp8-base").disabled = !isLora;
+  if (!isLora) $("cfg-fp8-base").checked = false;
   $("lora-config-section").classList.toggle("hidden", !isLora);
   $("fft-config-section").classList.toggle("hidden", isLora);
 
@@ -1370,16 +1495,25 @@ function serializePrompt(p) {
   }
   return p.skip ? `# ${line}` : line;
 }
-async function savePrompts() {
-  // Filter out prompts that have no text before saving
-  const validPrompts = currentPrompts.filter(
-    (p) => p.text && p.text.trim().length > 0,
-  );
-  const lines = validPrompts.map(serializePrompt);
-  await api(`/api/jobs/${currentJob}/prompts`, {
-    method: "PUT",
-    body: { prompts: lines },
-  });
+function validNetworkSettings() {
+  if ($("cfg-training-type").value === "full_finetune") return true;
+  const args = Object.fromEntries(gatherNetworkArgs().map(s => s.split("=")));
+  const algo = (args.algo || "lora").toLowerCase();
+  if (algo !== "lora" && $("cfg-multigpu-mode").value === "tp_sp" &&
+      document.querySelectorAll('input[name="gpu-select"]:checked').length > 1) {
+    showToast("TP/SP supports ordinary LoRA only. Choose DDP or switch to LoRA.");
+    return false;
+  }
+  const rank = Number(args.rank_dropout ?? 0);
+  if (!(rank >= 0 && rank < 1)) {
+    showToast("Rank Dropout must be at least 0 and less than 1.");
+    return false;
+  }
+  if (algo === "dora" && Number($("cfg-network-dropout").value) > 0) {
+    showToast("DoRA requires Network Dropout = 0. Use Module Dropout instead.");
+    return false;
+  }
+  return true;
 }
 function renderPrompts() {
   const list = $("prompts-list");
@@ -1692,6 +1826,89 @@ async function loadCheckpoints() {
     select.value = valToRestore;
   }
 }
+// [AniDream patch] Disk usage & cleanup
+let storageInfo = null, storageVersion = 0;
+function clearStorage() {
+  storageInfo = null;
+  storageVersion++;
+  $("storage-list").replaceChildren();
+  $("storage-summary").textContent = "";
+  $("btn-storage-cleanup").disabled = true;
+  $("storage-del-last-state").checked = false;
+}
+const fmtGB = (b) => (b / 1073741824).toFixed(2) + " GB";
+const fmtMB = (b) => b >= 1073741824 ? fmtGB(b) : (b / 1048576).toFixed(0) + " MB";
+async function loadStorage() {
+  if (!currentJob) return;
+  const jobAtStart = currentJob;
+  clearStorage();
+  const version = storageVersion;
+  try {
+    const data = await api(`/api/jobs/${jobAtStart}/storage`);
+    if (version !== storageVersion || currentJob !== jobAtStart) return;
+    storageInfo = { ...data, job: jobAtStart };
+    $("btn-storage-cleanup").disabled = false;
+  } catch (err) {
+    if (version === storageVersion) $("storage-summary").textContent = "Failed: " + err.message;
+    return;
+  }
+  const ck = storageInfo.checkpoints, st = storageInfo.states;
+  const ckBytes = ck.reduce((s, c) => s + c.bytes, 0);
+  const stBytes = st.reduce((s, c) => s + c.bytes, 0);
+  $("storage-summary").innerHTML =
+    `<small>Checkpoints: <b>${ck.length}</b> (${fmtMB(ckBytes)}) · Optimizer states: <b>${st.length}</b> (${fmtMB(stBytes)}) · Samples: ${fmtMB(storageInfo.samples_bytes)}</small>`;
+  const steps = ck.filter((c) => c.step !== null);
+  const newest = steps.length ? steps[steps.length - 1].name : null;
+  const list = $("storage-list");
+  list.innerHTML = "";
+  for (const c of ck) {
+    const keep = c.step === null || c.name === newest;
+    const row = document.createElement("label");
+    row.style.cssText = "display:flex; gap:8px; align-items:center; font-size:0.85rem;";
+    const input = document.createElement("input");
+    input.type = "checkbox";
+    input.className = "storage-keep";
+    input.dataset.name = c.name;
+    input.checked = keep;
+    row.append(input, document.createTextNode(c.name + " · " + fmtMB(c.bytes)));
+    list.appendChild(row);
+  }
+  if (!ck.length) list.innerHTML = "<small>No checkpoints yet.</small>";
+}
+function planCleanup() {
+  if (!storageInfo || storageInfo.job !== currentJob) return null;
+  const keep = new Set(Array.from(document.querySelectorAll(".storage-keep:checked")).map((e) => e.dataset.name));
+  const delCk = storageInfo.checkpoints.filter((c) => !keep.has(c.name));
+  const delLast = $("storage-del-last-state").checked;
+  const delSt = storageInfo.states.filter((s) =>
+    s.name === storageInfo.latest_state ? delLast : $("storage-del-step-states").checked);
+  const bytes = delCk.reduce((s, c) => s + c.bytes, 0) + delSt.reduce((s, c) => s + c.bytes, 0);
+  return { delCk, delSt, delLast, bytes };
+}
+$("btn-storage-refresh").addEventListener("click", loadStorage);
+$("btn-storage-cleanup").addEventListener("click", () => {
+  const inventory = storageInfo;
+  const plan = planCleanup();
+  if (!plan || (!plan.delCk.length && !plan.delSt.length)) { showToast("Nothing to delete"); return; }
+  const lines = [...plan.delCk.map((c) => c.name), ...plan.delSt.map((s) => s.name + "/")];
+  const shown = lines.slice(0, 12).join("\n") + (lines.length > 12 ? `\n… and ${lines.length - 12} more` : "");
+  showConfirm(`Delete files from ${inventory.job}?`,
+    `This permanently deletes ${lines.length} item(s), ${fmtMB(plan.bytes)}:\n\n${shown}` +
+    (plan.delLast ? "\n\nThe latest state is included — this job can't be resumed afterwards." : ""),
+    async () => {
+      try {
+      if (storageInfo !== inventory || currentJob !== inventory.job) return;
+      const r = await api(`/api/jobs/${inventory.job}/cleanup`, {
+          method: "POST",
+          body: { delete_checkpoints: plan.delCk.map((c) => c.name), delete_states: plan.delSt.map((s) => s.name), allow_latest_state: plan.delLast },
+        });
+        showToast(`Freed ${fmtMB(r.freed_bytes)}` + (r.failed.length ? ` · ${r.failed.length} failed` : ""));
+      } catch (err) { showToast(`Cleanup failed: ${err.message}`); }
+      loadStorage();
+      loadCheckpoints();
+    });
+});
+
 // Sample State
 let sampleState = {
   selectedPaths: new Set(),
@@ -2524,6 +2741,7 @@ async function loadGlobalSettings() {
     }
   }
   $("cfg-global-venv").value = config.venv_path || "";
+  $("cfg-global-model-dirs").value = (config.model_scan_dirs || []).join("\n");
   // Theme
   const theme = config.ui?.theme || "github-dark";
   $("cfg-theme").value = theme;
@@ -2573,6 +2791,8 @@ async function saveGlobalSettings() {
   const config = {
     model_paths,
     venv_path: $("cfg-global-venv").value,
+    model_scan_dirs: $("cfg-global-model-dirs").value
+      .split(/\r?\n/).map((s) => s.trim().replace(/^["']|["']$/g, "")).filter(Boolean),
     ui: {
       ...(existingConfig.ui || {}),
       theme: $("cfg-theme").value,
@@ -2599,6 +2819,7 @@ async function saveGlobalSettings() {
   await api("/api/global-config", { method: "PUT", body: config });
   closeModal("modal-global-settings");
   showToast("Global settings saved");
+  loadDitModels(); // [AniDream patch]
 }
 // === Background Image Functions ===
 function applyBackground(
@@ -3359,7 +3580,7 @@ $("btn-run").addEventListener("click", async () => {
       "Sampling is enabled but no prompts are defined.\n\nContinue training without generating samples...\n\n";
   }
   // Auto-save first
-  if (isDirty) await saveJob();
+  if (!validNetworkSettings() || (isDirty && !(await saveJob()))) return;
   const result = await api(`/api/jobs/${currentJob}/train/start`, {
     method: "POST",
   });
@@ -3378,7 +3599,7 @@ $("btn-run").addEventListener("click", async () => {
 $("btn-gen-sample").addEventListener("click", async () => {
   if (!currentJob) return;
   savePromptTransientSettings();
-  if (isDirty) await saveJob();
+  if (!validNetworkSettings() || (isDirty && !(await saveJob()))) return;
   if (currentPrompts.length === 0) {
     showToast("Add sample prompts first");
     return;
@@ -3743,3 +3964,299 @@ async function init() {
 }
 init();
 window.addEventListener("beforeunload", () => savePromptTransientSettings());
+
+// ==========================================
+//  [AniDream patch] Presets + steps calculator
+// ==========================================
+// epochs = how many times each image (× repeats) is seen; min/max clamp the step count.
+// LR values are for RAdamScheduleFree / AdamW-type optimizers (not Prodigy / DAdapt).
+const AD_PRESETS = {
+  style: {
+    algo: "", dim: 32, alpha: 16, lr: "0.0001", epochs: 15, min: 1500, max: 5000,
+    hint: "Style. Captions: trigger first, then WHAT is in the picture (who, what, where).\n" +
+      "Do NOT write style words (oil painting, brush strokes, painterly, flat colors…) — they would absorb the style instead of the LoRA.\n" +
+      "Remove watermarks / artist signatures, upscale images under ~1 MP. 100–300 images is a good size.",
+  },
+  style_loha: {
+    algo: "loha", dim: 16, alpha: 8, lr: "0.0001", epochs: 15, min: 1500, max: 5000,
+    hint: "Style with fine texture (brush strokes, grain). LoHa remembers more small detail than LoRA at the same dim, but overcooks easier:\n" +
+      "keep several checkpoints and compare. Captions — same rules as the Style preset.",
+  },
+  character: {
+    algo: "", dim: 16, alpha: 8, lr: "0.0001", epochs: 15, min: 800, max: 2500,
+    hint: "Character. Two captioning schools, both work:\n" +
+      "• Tag everything (Danbooru way, default for Anima): trigger + ALL traits (hair, eyes, piercings…) + what changes. Flexible, traits can be changed in the prompt; you write trigger + key traits when generating.\n" +
+      "• Trigger absorbs the look: trigger + only what CHANGES (clothes, pose, background). Short prompts, but traits stick to the trigger and are harder to change.\n" +
+      "Either way: variable traits (glasses, hair up/down, anatomy variants) are captioned on every image, and the other variant too.\n" +
+      "Remove hype words (beautiful, sexy, masterpiece) from captions. 30–60 varied images are enough.\n" +
+      "Check checkpoints with the character in a DIFFERENT outfit and place: the outfit must change, the look must stay.",
+  },
+  character_onestyle: {
+    algo: "lokr", factor: 8, dim: 100000, alpha: 1, lr: "0.0002", epochs: 15, min: 800, max: 2500,
+    hint: "Character whose images are all in one style. LoKr picks up the style less than LoRA.\n" +
+      "Step 1: train this, take a middle checkpoint where the face is recognisable.\n" +
+      "Step 2: generate the character with it at 0.6–0.8 in many other styles (@artist tags, style LoRAs), keep the recognisable ones (30–60).\n" +
+      "Step 3: train the final LoRA on that set, with the style of each image as a tag in its caption.\n" +
+      "Captions — same rules as the Character preset. Dim 100000 = LoKr full matrices (file stays small).",
+  },
+  character_dora: {
+    algo: "dora", dim: 16, alpha: 8, lr: "0.0001", epochs: 15, min: 800, max: 2500,
+    hint: "Character with DoRA: often holds small details of the design more precisely than LoRA; trains slower.\n" +
+      "DoRA builds the character early (about a third of the run); 15 epochs did not overcook a 30-image character, 8–10 saves time.\n" +
+      "Captions — same rules as the Character preset. Note: AnimaMerger can bake a DoRA into a model, but can't mix it with other LoRAs.",
+  },
+  object: {
+    algo: "", dim: 16, alpha: 8, lr: "0.0001", epochs: 12, min: 600, max: 2000,
+    hint: "Object / weapon / outfit. Captions: trigger + who holds or wears it, angle, background — not the details of the object itself.\n" +
+      "Use different angles and owners, otherwise the LoRA learns the person together with the object. 20–50 images.",
+  },
+  concept: {
+    algo: "", dim: 32, alpha: 16, lr: "0.0001", epochs: 15, min: 1000, max: 3000,
+    hint: "Concept / pose / action. Captions: trigger + full description of the rest (characters, clothes, place).\n" +
+      "Different characters and styles, so the LoRA learns the concept and not a person or style. 40–100 images.",
+  },
+  toolkit: {
+    algo: "", dim: 32, alpha: 16, lr: "0.0001", epochs: 12, min: 2000, max: 6000,
+    hint: "Concept toolkit — one LoRA with several related elements.\n" +
+      "Captions: a shared trigger + an explicit tag for EVERY element present on the image; complex elements get sub-tags.\n" +
+      "Images per element by complexity: simple 15–25, medium 25–50, complex 50–100+. One toolkit = 80–200 images; split into 2–3 toolkits by theme rather than one huge LoRA.\n" +
+      "Balance rare elements with num_repeats (separate dataset folder). Check: each tag alone, then 2–3 together.",
+  },
+};
+
+const AD_KNOWN_HINT =
+  "\n\nBase already knows it:\n" +
+  "• Trigger = the base's own tag, with spaces (alexander (fate), not alexander_(fate)), plus the series tag if there is one.\n" +
+  "• First run the base WITHOUT the LoRA on 3–4 seeds and note what it gets wrong — that is what the LoRA must fix and what to watch in samples.\n" +
+  "• Look for a 'neighbour' the base mixes it with (another form, older/younger version, similar character); keep that tag out of captions and put it into the negative if it leaks.\n" +
+  "• Add a sample line with just the base tag: if a checkpoint makes it WORSE than the plain base, it is overriding the base — don't use it.";
+
+function adEff() {
+  const p = AD_PRESETS[$("ad-preset").value];
+  if (!p) return null;
+  if (!$("ad-known").checked) return p;
+  const q = { ...p };
+  if (p.algo !== "lokr") { q.dim = Math.max(8, Math.round(p.dim / 2)); q.alpha = Math.max(4, Math.round(p.alpha / 2)); }
+  q.epochs = Math.max(4, Math.round(p.epochs * 0.6));
+  q.min = Math.round(p.min * 0.6 / 50) * 50;
+  q.max = Math.round(p.max * 0.6 / 50) * 50;
+  q.hint = p.hint + AD_KNOWN_HINT;
+  return q;
+}
+
+function adRound(n, to) { return Math.max(to, Math.round(n / to) * to); }
+
+function adCalc() {
+  const imgs = parseInt($("ad-images").value, 10);
+  const ep = parseFloat($("ad-epochs").value);
+  const p = adEff();
+  if (!(imgs > 0) || !(ep > 0)) { $("ad-result").value = ""; $("ad-result-info").textContent = "Uses Batch Size and Gradient Accumulation from the Dataset tab."; return null; }
+  const bs = Math.max(1, safeInt($("cfg-batch-size").value, 1));
+  const ga = Math.max(1, safeInt($("cfg-grad-acc").value, 1));
+  const selected = document.querySelectorAll('input[name="gpu-select"]:checked').length;
+  const replicas = $("cfg-multigpu-mode").value === "tp_sp" ? 1 : Math.max(1, selected);
+  const effectiveBatch = bs * ga * replicas;
+  const raw = Math.ceil((imgs * ep) / effectiveBatch);
+  let steps = adRound(raw, 50);
+  let note = "";
+  // preset limits are in images seen (batch 1); convert to optimizer steps
+  const pMin = p ? adRound(p.min / effectiveBatch, 50) : 0;
+  const pMax = p ? adRound(p.max / effectiveBatch, 50) : 0;
+  if (p && steps < pMin) { steps = pMin; note = ` (raised to the preset minimum ${pMin})`; }
+  if (p && steps > pMax) { steps = pMax; note = ` (capped at the preset maximum ${pMax} — big dataset needs fewer epochs)`; }
+  const save = adRound(steps / 8, 50);
+  const sample = Math.min(Math.max(250, adRound(steps / 6, 50)), adRound(steps / 4, 50));
+  const realEp = (steps * effectiveBatch / imgs).toFixed(1);
+  $("ad-result").value = `${steps} steps · save every ${save} · samples every ${sample}`;
+  $("ad-result-info").textContent = `${imgs} × ${ep} epochs ÷ (batch ${bs} × accum ${ga} × replicas ${replicas}) = ${raw}${note}. ≈ ${realEp} epochs in the end.`;
+  return { steps, save, sample };
+}
+
+function adApplyPreset() {
+  const p = adEff();
+  if (!p) { showToast("Choose what you are training first"); return; }
+  if ($("cfg-training-type").value === "full_finetune") { showToast("Presets are for LoRA training, not full finetune"); return; }
+  $("cfg-lx-algo").value = p.algo;
+  $("cfg-lx-factor").value = p.factor ?? "";
+  $("cfg-network-dim").value = p.dim;
+  $("cfg-network-alpha").value = p.alpha;
+  const opt = $("cfg-optimizer").value;
+  const lrSkipped = /prodigy|dadapt/i.test(opt);
+  if (!lrSkipped) $("cfg-learning-rate").value = p.lr;
+  $("cfg-flow-shift").value = 3;
+  if (p.algo && $("cfg-lx-loraplus").value && p.algo !== "dora") $("cfg-lx-loraplus").value = "";
+  if (p.algo && $("cfg-lx-rank-dropout").value) $("cfg-lx-rank-dropout").value = "";
+  $("ad-epochs").value = p.epochs;
+  const res = safeInt($("cfg-resolution").value, 1024);
+  $("ad-preset-hint").textContent = p.hint +
+    `\n\nSet: ${p.algo ? p.algo.toUpperCase() : "LoRA"}, dim ${p.dim} / alpha ${p.alpha}` +
+    (lrSkipped ? `, LR not changed (${opt} picks it itself)` : `, LR ${p.lr}`) +
+    `, flow shift 3` + (res >= 1536 ? " (resolution ≥ 1536: 3 or a bit higher)" : "") +
+    ($("ad-known").checked ? `, epochs ${p.epochs} (base already knows it)` : "") +
+    `. Optimizer, resolution and blocks were not touched.`;
+  $("ad-preset-hint").style.display = "block";
+  adCalc();
+  checkDirty();
+  showToast("Preset applied — check the fields and Save");
+}
+
+let countVersion = 0;
+function resetImageCount() {
+  countVersion++;
+  $("ad-images").value = "";
+  $("ad-images-info").textContent = "Count or enter the image total for this job.";
+  adCalc();
+}
+async function adCount() {
+  resetImageCount();
+  const version = countVersion;
+  const subs = currentSubsets.filter((s) => !s.is_reg && s.image_dir);
+  if (!subs.length) { showToast("No dataset folders on the Dataset tab"); return; }
+  try {
+    const r = await api("/api/count-images", { method: "POST", body: {
+      dirs: subs.map((s) => s.image_dir), caption_extension: $("cfg-caption-ext").value || ".txt"
+    } });
+    if (version !== countVersion) return;
+    let total = 0;
+    const parts = [];
+    r.results.forEach((x, i) => {
+      const rep = Math.max(1, safeInt(subs[i].num_repeats, 1));
+      const name = x.dir.split(/[\\/]/).pop();
+      if (x.error) { parts.push(`${name}: ${x.error}`); return; }
+      total += x.images * rep;
+      let s = `${name}: ${x.images}${rep > 1 ? " ×" + rep : ""}`;
+      if (x.captions < x.images) s += ` (no caption: ${x.images - x.captions})`;
+      parts.push(s);
+    });
+    $("ad-images").value = total || "";
+    $("ad-images-info").textContent = parts.join(" · ");
+    adCalc();
+  } catch (e) {
+    showToast("Count failed: " + e.message);
+  }
+}
+
+function adFill() {
+  const r = adCalc();
+  if (!r) { showToast("Enter the number of images first"); return; }
+  const stepsRadio = document.querySelector('input[name="duration-unit"][value="steps"]');
+  if (stepsRadio && !stepsRadio.checked) { stepsRadio.checked = true; updateDurationUnit(); }
+  $("cfg-max-steps").value = r.steps;
+  $("cfg-save-every-steps").value = r.save;
+  $("cfg-sample-every-steps").value = r.sample;
+  checkDirty();
+  showToast(`Steps set: ${r.steps}`);
+}
+
+$("ad-preset-apply").addEventListener("click", adApplyPreset);
+$("ad-count").addEventListener("click", adCount);
+$("ad-fill").addEventListener("click", adFill);
+["ad-images", "ad-epochs", "cfg-batch-size", "cfg-grad-acc"].forEach((id) => $(id).addEventListener("input", adCalc));
+document.addEventListener("change", event => {
+  if (event.target.matches('input[name="gpu-select"], #cfg-multigpu-mode')) adCalc();
+});
+["ad-preset", "ad-known"].forEach((id) => $(id).addEventListener("change", () => {
+  const p = adEff();
+  if (p) { $("ad-epochs").value = p.epochs; adCalc(); }
+}));
+
+// ==========================================
+//  Training Queue (AniDream patch)
+// ==========================================
+let queueData = null;
+function escQ(t) {
+  return String(t).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+}
+function renderQueue(q) {
+  if (!q || !$("queue-panel")) return;
+  queueData = q;
+  $("queue-count").textContent = q.items.length;
+  const st = $("queue-state");
+  st.textContent = q.active ? (q.current ? "running" : (q.trainingRunning ? "waiting" : "active")) : "idle";
+  st.classList.toggle("active", !!q.active);
+  const cur = $("queue-current");
+  if (q.current) {
+    cur.textContent = "▶ " + q.current;
+    cur.title = q.current;
+    cur.classList.remove("hidden");
+  } else {
+    cur.classList.add("hidden");
+  }
+  const list = $("queue-list");
+  const signature = JSON.stringify(q.items);
+  if (list.dataset.items !== signature) {
+    const focused = list.contains(document.activeElement) ? document.activeElement : null;
+    const name = focused?.closest("li")?.dataset.name;
+    list.dataset.items = signature;
+    if (!q.items.length) {
+      list.innerHTML = '<li class="queue-empty">empty</li>';
+    } else {
+      list.innerHTML = q.items
+        .map(
+          (n, i) => `<li data-name="${escQ(n)}"><span class="q-name" title="${escQ(n)}">${escQ(n)}</span>` +
+            `<button class="q-btn" data-act="up" title="Move up" ${i === 0 ? "disabled" : ""}>▲</button>` +
+            `<button class="q-btn" data-act="down" title="Move down" ${i === q.items.length - 1 ? "disabled" : ""}>▼</button>` +
+            `<button class="q-btn" data-act="remove" title="Remove">✕</button></li>`,
+        )
+        .join("");
+    }
+    if (name) {
+      const row = Array.from(list.children).find(el => el.dataset.name === name);
+      row?.querySelector(`button[data-act="${focused.dataset.act}"]`)?.focus();
+    }
+  }
+  $("btn-queue-start").classList.toggle("hidden", !!q.active);
+  $("btn-queue-pause").classList.toggle("hidden", !q.active);
+  $("chk-queue-stop-on-error").checked = !!q.stopOnError;
+  const err = $("queue-error");
+  if (q.lastError) {
+    err.textContent = "Last error: " + q.lastError;
+    err.classList.remove("hidden");
+  } else {
+    err.classList.add("hidden");
+  }
+  const addBtn = $("btn-queue-add");
+  if (addBtn && currentJob) {
+    const inQ = q.items.includes(currentJob) || q.current === currentJob;
+    addBtn.disabled = inQ;
+    addBtn.textContent = inQ ? "✓ Queued" : "＋ Queue";
+  }
+}
+async function queueCall(url, body) {
+  try {
+    const q = await api(url, { method: body === undefined ? "GET" : "POST", body });
+    renderQueue(q);
+    if (typeof loadJobs === "function" && body !== undefined) loadJobs();
+    return q;
+  } catch (e) {
+    showToast(e.message);
+  }
+}
+if ($("queue-panel")) {
+  $("btn-queue-add").addEventListener("click", async () => {
+    if (!currentJob) return;
+    if (!validNetworkSettings() || (isDirty && !(await saveJob()))) return;
+    const q = await queueCall("/api/queue/add", { name: currentJob });
+    if (q) showToast(`"${currentJob}" added to the queue`);
+  });
+  $("btn-queue-start").addEventListener("click", () => queueCall("/api/queue/start", {}));
+  $("btn-queue-pause").addEventListener("click", () => queueCall("/api/queue/pause", {}));
+  $("btn-queue-clear").addEventListener("click", () => {
+    if (!queueData || !queueData.items.length) return;
+    if (confirm("Remove all waiting jobs from the queue?")) queueCall("/api/queue/clear", {});
+  });
+  $("chk-queue-stop-on-error").addEventListener("change", (e) =>
+    queueCall("/api/queue/options", { stopOnError: e.target.checked }),
+  );
+  $("queue-list").addEventListener("click", (e) => {
+    const btn = e.target.closest(".q-btn");
+    if (!btn || btn.disabled) return;
+    const name = btn.closest("li").dataset.name;
+    const act = btn.dataset.act;
+    if (act === "remove") queueCall("/api/queue/remove", { name });
+    else queueCall("/api/queue/move", { name, dir: act === "up" ? -1 : 1 });
+  });
+  const pollQueue = () => queueCall("/api/queue");
+  pollQueue();
+  setInterval(pollQueue, 4000);
+}
