@@ -17,6 +17,32 @@ CACHED_MODELS = None
 APP_ACCELERATOR = None
 CURRENT_LORA = {"path": None, "mul": 1.0}
 
+def _remember_dora(network, weights):
+    # A negative multiplier cannot invert normalization. Keep the affected
+    # weights on CPU, including the fallback layers of mixed adapters.
+    if not any(key.endswith(".dora_scale") for key in weights):
+        return
+    for layer in network.text_encoder_loras + network.unet_loras:
+        module = layer.org_module
+        if not hasattr(module, "_dora_original"):
+            module._dora_original = module.weight.detach().to("cpu", copy=True)
+
+
+@torch.no_grad()
+def _restore_dora(models):
+    restored = False
+    for name in ("dit", "dit_secondary", "qwen3"):
+        model = models.get(name)
+        if model is None:
+            continue
+        for module in model.modules():
+            if hasattr(module, "_dora_original"):
+                module.weight.copy_(module._dora_original)
+                del module._dora_original
+                restored = True
+    return restored
+
+
 def _apply_lora(accelerator, models, lora_path, multiplier):
     import networks.lora_anima
     net, sd = networks.lora_anima.create_network_from_weights(
@@ -27,6 +53,7 @@ def _apply_lora(accelerator, models, lora_path, multiplier):
         unet=models["dit"],
         for_inference=True
     )
+    _remember_dora(net, sd)
     net.merge_to([models["qwen3"]], models["dit"], sd, models["dtype"], accelerator.device)
     del net
 
@@ -42,6 +69,7 @@ def _apply_lora(accelerator, models, lora_path, multiplier):
             for_inference=True,
             weights_sd=sd,
         )
+        _remember_dora(net_sec, sd)
         net_sec.merge_to([], models["dit_secondary"], sd, models["dtype"], sec_device)
         del net_sec
 
@@ -59,10 +87,12 @@ def manage_lora(accelerator, models, target_path, target_mul):
     if CURRENT_LORA["path"]:
         logger.info(f"Unmerging previous LoRA: {CURRENT_LORA['path']}")
         try:
-            _apply_lora(accelerator, models, CURRENT_LORA["path"], -CURRENT_LORA["mul"])
+            if not _restore_dora(models):
+                _apply_lora(accelerator, models, CURRENT_LORA["path"], -CURRENT_LORA["mul"])
             CURRENT_LORA["path"] = None
         except Exception as e:
             logger.error(f"Failed to unmerge LoRA: {e}")
+            raise
             
     # Merge new if specified
     if target_path:
@@ -72,7 +102,9 @@ def manage_lora(accelerator, models, target_path, target_mul):
             CURRENT_LORA["path"] = target_path
             CURRENT_LORA["mul"] = target_mul
         except Exception as e:
+            _restore_dora(models)
             logger.error(f"Failed to merge LoRA: {e}")
+            raise
 
 def load_models(args, accelerator):
     weight_dtype = torch.float32
@@ -124,6 +156,8 @@ def load_models(args, accelerator):
             for_inference=True
         )
         
+        if args.server_port:
+            _remember_dora(network, weights_sd)
         network.merge_to([qwen3_text_encoder], dit, weights_sd, weight_dtype, "cpu")
         logger.info(f"LoRA merged with multiplier {args.network_mul}")
         

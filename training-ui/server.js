@@ -140,10 +140,10 @@ app.get('/api/models', (req, res) => {
     try {
         const gc = getGlobalConfig();
         const dirs = new Set();
-        const globalDit = stripQuotes(gc.model_paths?.dit_path || '');
+        const globalDit = toNativePath(stripQuotes(gc.model_paths?.dit_path || ''));
         if (globalDit) dirs.add(path.dirname(globalDit));
         for (const d of (gc.model_scan_dirs || [])) {
-            const dd = stripQuotes(String(d)).trim();
+            const dd = toNativePath(stripQuotes(String(d)).trim());
             if (dd) dirs.add(dd);
         }
         const MIN_SIZE = 1024 * 1024 * 1024; // >1 GB: full models only, skip LoRAs
@@ -176,18 +176,23 @@ app.post('/api/count-images', (req, res) => {
     const IMG = new Set(['.png', '.jpg', '.jpeg', '.webp', '.bmp', '.jxl', '.avif']);
     const out = [];
     for (const raw of (req.body?.dirs || [])) {
-        const dir = stripQuotes(String(raw || '')).trim();
+        const dir = toNativePath(stripQuotes(String(raw || '')).trim());
         const r = { dir, images: 0, captions: 0, error: null };
         if (!dir) { r.error = 'empty path'; out.push(r); continue; }
         try {
             const names = fs.readdirSync(dir);
-            const lower = new Set(names.map((n) => n.toLowerCase()));
+            const normalize = name => process.platform === 'win32' ? name.toLowerCase() : name;
+            const captions = new Set(names.map(normalize));
+            const extension = String(req.body.caption_extension || '.txt');
+            const suffix = extension.startsWith('.') ? extension : '.' + extension;
             for (const n of names) {
                 const ext = path.extname(n).toLowerCase();
                 if (!IMG.has(ext)) continue;
                 r.images++;
-                const stem = n.slice(0, n.length - ext.length).toLowerCase();
-                if (lower.has(stem + '.txt') || lower.has(stem + '.caption')) r.captions++;
+                const stem = n.slice(0, n.length - ext.length);
+                const parts = stem.split("_");
+                if (captions.has(normalize(stem + suffix)) ||
+                    (parts.length >= 5 && captions.has(normalize(parts.slice(0, -4).join("_") + suffix)))) r.captions++;
             }
         } catch (e) { r.error = e.code === 'ENOENT' ? 'folder not found' : e.message; }
         out.push(r);
@@ -376,7 +381,7 @@ function broadcastStatus(jobName, status) {
 }
 
 // Only consider state directories with evidence of a finished save.
-function usableState(dir) {
+function usableState(dir, luminaFull = false) {
     const read = name => fs.readFileSync(path.join(dir, name), 'utf8').trim();
     const present = name => {
         try {
@@ -384,8 +389,10 @@ function usableState(dir) {
             return st.isFile() && st.size > 0;
         } catch { return false; }
     };
-    const meta = JSON.parse(read('train_state.json'));
-    if (!Number.isSafeInteger(meta.current_step) || meta.current_step < 0) return false;
+    if (!luminaFull || fs.existsSync(path.join(dir, 'train_state.json')) || fs.existsSync(path.join(dir, 'tp_state.json'))) {
+        const meta = JSON.parse(read('train_state.json'));
+        if (!Number.isSafeInteger(meta.current_step) || meta.current_step < 0) return false;
+    }
     if (fs.existsSync(path.join(dir, 'tp_state.json'))) {
         const manifest = JSON.parse(read('tp_state.json'));
         const size = manifest.parallel_size ?? manifest.tp_size;
@@ -409,7 +416,13 @@ function usableState(dir) {
     return model && optimizer && present('scheduler.bin');
 }
 
-function findLastStateDir(jobPath) {
+function findLastStateDir(jobPath, strict = true) {
+    const config = path.join(jobPath, 'config.toml');
+    let luminaFull = false;
+    if (fs.existsSync(config)) {
+        const job = TOML.parse(fs.readFileSync(config, 'utf8'));
+        luminaFull = !job.network_arguments?.network_module && getArchForJob(job).id === 'lumina';
+    }
     const output = path.join(jobPath, 'output');
     if (!fs.existsSync(output)) return null;
     const candidates = fs.readdirSync(output, { withFileTypes: true })
@@ -419,11 +432,11 @@ function findLastStateDir(jobPath) {
         .sort((a, b) => b.time - a.time);
     for (const { dir } of candidates) {
         try {
-            if (usableState(dir)) return dir;
+            if (usableState(dir, luminaFull)) return dir;
         } catch { /* interrupted metadata or missing rank */ }
         console.warn('[auto-resume] Skipping incomplete or unsupported state:', dir);
     }
-    if (candidates.length) {
+    if (strict && candidates.length) {
         throw new Error('No usable state found. Select Resume manually or disable auto-resume to start fresh.');
     }
     return null;
@@ -450,7 +463,7 @@ function buildTrainingConfig(jobName, jobPath, training = true) {
     merged.model_arguments = buildModelArgs(arch, globalConfig);
 
     // [AniDream patch] Per-job DiT override: if the job has its own model, use it instead of the global one
-    const ditOverride = stripQuotes(jobConfig.model_override?.dit_path || '').trim();
+    const ditOverride = toNativePath(stripQuotes(jobConfig.model_override?.dit_path || '').trim());
     if (ditOverride) {
         if (!fs.existsSync(ditOverride)) {
             throw new Error(`Job model not found: ${ditOverride}. Fix the "Base Model" field on the Network tab or clear it to use the global model.`);
@@ -1317,8 +1330,8 @@ function listJobStorage(jobPath) {
     for (const e of fs.readdirSync(outputDir, { withFileTypes: true })) {
         const full = path.join(outputDir, e.name);
         let st; try { st = fs.statSync(full); } catch { continue; }
-        if (e.isFile() && e.name.endsWith('.safetensors')) {
-            const m = e.name.match(/-step(\d+)\.safetensors$/) || e.name.match(/-(\d{6})\.safetensors$/);
+        if (e.isFile() && /\.(?:safetensors|ckpt)$/i.test(e.name)) {
+            const m = e.name.match(/-step(\d+)\.(?:safetensors|ckpt)$/i) || e.name.match(/-(\d{6})\.(?:safetensors|ckpt)$/i);
             res.checkpoints.push({ name: e.name, bytes: st.size, mtime: st.mtimeMs, step: m ? parseInt(m[1]) : null });
         } else if (e.isDirectory() && e.name.endsWith('-state')) {
             res.states.push({ name: e.name, bytes: dirSize(full), mtime: st.mtimeMs });
@@ -1328,7 +1341,7 @@ function listJobStorage(jobPath) {
     }
     res.checkpoints.sort((a, b) => (a.step ?? Infinity) - (b.step ?? Infinity) || a.mtime - b.mtime);
     res.states.sort((a, b) => b.mtime - a.mtime);
-    const last = findLastStateDir(jobPath);
+    const last = findLastStateDir(jobPath, false);
     res.latest_state = last ? path.basename(last) : null;
     return res;
 }

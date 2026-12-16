@@ -31,10 +31,15 @@ test('auto-resume skips interrupted saves and rejects a wholly incomplete run', 
         fs.writeFileSync(path.join(dir, 'train_state.json'), '{"current_step":12}');
     }
     assert.throws(find, /No usable state/);
+    assert.equal(context.findLastStateDir(job, false), null);
     for (const name of ['model.safetensors', 'optimizer.bin', 'scheduler.bin', 'random_states_0.pkl'])
         fs.writeFileSync(path.join(old, name), 'data');
     fs.utimesSync(old, 1, 1);
     assert.equal(find(), old);
+    fs.unlinkSync(path.join(old, "train_state.json"));
+    assert.equal(context.usableState(old, true), true);
+    assert.throws(() => context.usableState(old));
+    fs.writeFileSync(path.join(old, "train_state.json"), '{"current_step":12}');
     fs.writeFileSync(path.join(recent, 'tp_state.json'), '{"parallel_size":2}');
     fs.writeFileSync(path.join(recent, '.parallel_save_id'), '2');
     fs.writeFileSync(path.join(recent, '.parallel_save_complete'), '1');
@@ -47,19 +52,35 @@ test('auto-resume skips interrupted saves and rejects a wholly incomplete run', 
 test('failed save blocks both Train and Queue', async () => {
     const calls = [];
     const context = {
-        currentJob: 'example', isDirty: true, showToast() {}, gatherConfig() {},
+        currentJob: 'example', isDirty: true, showToast() {}, gatherConfig() {return {};},
         gatherDataset: () => ({ datasets: [{ subsets: [{image_dir:'x'}, {image_dir:'X'}] }] }),
         api: url => calls.push(url), queueCall: url => calls.push(url),
         $: () => ({ value: '' }),
     };
-    vm.runInNewContext(section(ui, 'async function saveJob()', 'function checkDirty()') +
+    vm.runInNewContext(section(ui, 'function gatherNetworkArgs()', 'function gatherDataset()') +
+        section(ui, 'async function saveJob()', 'function checkDirty()') +
         section(ui, 'function validNetworkSettings()', 'function renderPrompts()'), context);
     const train = section(ui, '// Auto-save first', 'if (result.error)');
     const queue = section(ui, '$("btn-queue-add").addEventListener', 'if (q) showToast');
     for (const code of [train, queue.slice(queue.indexOf('if (!currentJob)'))])
         await vm.runInNewContext('(async () => {\n' + code + '\n})()', context);
     assert.deepEqual(calls, []);
-    context.$ = id => ({ value: ({'cfg-lx-algo':'dora', 'cfg-network-dropout':'0.2'})[id] });
+    Object.assign(context, {currentPrompts: [], serializePrompt() {}, checkDirty() {context.isDirty = false;},
+        gatherDataset: () => ({datasets:[{subsets:[]}]})});
+    for (const code of [train, queue.slice(queue.indexOf('if (!currentJob)'))]) {
+        context.isDirty = true;
+        await vm.runInNewContext('(async () => {\n' + code + '\n})()', context);
+    }
+    const saves = ['/api/jobs/example','/api/jobs/example/prompts'];
+    assert.deepEqual(calls, [...saves, '/api/jobs/example/train/start', ...saves, '/api/queue/add']);
+    calls.length = 0;
+    await Promise.all([context.saveJob(), context.saveJob()]);
+    assert.deepEqual(calls, [...saves, ...saves]);
+    context.$ = id => ({ value: id === 'cfg-network-args' ? 'rank_dropout=1' : '' });
+    assert.equal(context.validNetworkSettings(), false);
+    context.$ = id => ({ value: id === 'cfg-network-args' ? 'algo=dora' : id === 'cfg-network-dropout' ? '0.2' : '' });
+    assert.equal(context.validNetworkSettings(), false);
+    context.$ = id => ({ value: ({'cfg-lx-algo':'dora', 'cfg-network-dropout':'0.2'})[id] || '' });
     assert.equal(context.validNetworkSettings(), false);
 });
 
@@ -97,4 +118,29 @@ test('Stop retains ownership through close and logs the exit once', async () => 
     assert.equal(runningJobs.size, 0);
     assert.equal(logStream.writableEnded, true);
     assert.equal(output.match(/exit code/g).length, 1);
+});
+
+test('storage ignores stale responses and preserves literal checkpoint names', async () => {
+    const fields = {}, rows = [], pending = [];
+    const el = () => ({style:{}, dataset:{}, replaceChildren(){ rows.length = 0; },
+        append(...nodes){ this.nodes = nodes; }, appendChild(row){ rows.push(row); }});
+    const ctx = { currentJob:'first', $: id => fields[id] ??= el(),
+        document:{createElement:el, createTextNode:s => s,
+            querySelectorAll:() => rows.map(row => row.nodes[0]).filter(input => input.checked)},
+        api:() => new Promise(resolve => pending.push(resolve)) };
+    vm.runInNewContext(section(ui, 'let storageInfo =', '$("btn-storage-refresh").addEventListener'), ctx);
+    const first = ctx.loadStorage();
+    ctx.currentJob = 'second';
+    const second = ctx.loadStorage();
+    const name = 'x&amp;y.ckpt';
+    pending[1]({checkpoints:[{name,step:null,bytes:12}],states:[],samples_bytes:0});
+    await second;
+    pending[0]({checkpoints:[],states:[],samples_bytes:0});
+    await first;
+    assert.equal(rows[0].nodes[0].dataset.name, name);
+    assert.equal(ctx.planCleanup().delCk.length, 0);
+    rows[0].nodes[0].checked = false;
+    assert.equal(ctx.planCleanup().delCk[0].name, name);
+    ctx.currentJob = 'third';
+    assert.equal(ctx.planCleanup(), null);
 });

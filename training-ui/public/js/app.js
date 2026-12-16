@@ -68,6 +68,7 @@ function connectWS() {
   const proto = location.protocol === "https:" ? "wss" : "ws";
   ws = new WebSocket(`${proto}://${location.host}`);
   ws.onopen = () => {
+    trainingProgress.setRunning(false); // reset before status and buffered log replay
     if (currentJob) {
       ws.send(JSON.stringify({ type: "subscribe", job: currentJob }));
     }
@@ -269,6 +270,8 @@ async function selectJob(name) {
   isDirty = false;
   trainingProgress.setRunning(false);
   currentJob = name;
+  clearStorage();
+  resetImageCount();
   if (queueData) renderQueue(queueData);
   if (samplesPollTimer) {
     clearInterval(samplesPollTimer);
@@ -588,7 +591,8 @@ function populateConfig(config) {
     $("cfg-lx-cross-dim").value = kv.cross_attn_dim ?? "";
     $("cfg-lx-mlp-dim").value = kv.mlp_dim ?? "";
     $("cfg-lx-mod-dim").value = kv.mod_dim ?? "";
-    $("cfg-lx-loraplus").value = kv.loraplus_lr_ratio ?? kv.loraplus_unet_lr_ratio ?? "";
+  $("cfg-lx-loraplus").value = kv.loraplus_lr_ratio ?? "";
+  if (kv.loraplus_unet_lr_ratio != null) rest.push("loraplus_unet_lr_ratio=" + kv.loraplus_unet_lr_ratio);
     $("cfg-lx-rank-dropout").value = kv.rank_dropout ?? "";
     $("cfg-lx-module-dropout").value = kv.module_dropout ?? "";
     $("cfg-lx-llm-adapter").checked = String(kv.train_llm_adapter ?? "") === "True";
@@ -596,7 +600,7 @@ function populateConfig(config) {
     $("cfg-lx-factor").value = kv.factor ?? "";
     $("cfg-network-args").value = rest.join(" ");
   }
-  $("cfg-fp8-base").checked = t.fp8_base ?? false; // [AniDream patch]
+  $("cfg-fp8-base").checked = trainingType === "lora" && !!t.fp8_base;
   // HuggingFace
   const hfEnabled = !!t.huggingface_repo_id;
   $("cfg-hf-enable").checked = hfEnabled;
@@ -814,7 +818,7 @@ function gatherConfig() {
       flash_attn: $("cfg-flash-attn").checked,
       torch_compile: $("cfg-torch-compile").checked,
       lowram: $("cfg-lowram").checked,
-      ...($("cfg-fp8-base").checked && { fp8_base: true }), // [AniDream patch]
+      ...($("cfg-training-type").value === "lora" && $("cfg-fp8-base").checked && { fp8_base: true }), // [AniDream patch]
       blocks_to_swap: safeInt($("cfg-blocks-to-swap").value),
       ...($("cfg-activation-offload").value === "cpu" && {
         cpu_offload_checkpointing: true,
@@ -1036,7 +1040,7 @@ function gatherNetworkArgs() {
   const lp = $("cfg-lx-loraplus").value.trim();
   if (lp && Number(lp) > 0) add("loraplus_lr_ratio", lp);
   const rd = $("cfg-lx-rank-dropout").value.trim();
-  if (rd && Number(rd) > 0) add("rank_dropout", rd);
+  if (rd && Number(rd) !== 0) add("rank_dropout", rd);
   const md = $("cfg-lx-module-dropout").value.trim();
   if (md && Number(md) > 0) add("module_dropout", md);
   if ($("cfg-lx-llm-adapter").checked) add("train_llm_adapter", "True");
@@ -1299,12 +1303,22 @@ async function saveJob() {
   const prompts = JSON.parse(JSON.stringify(currentPrompts));
   const negative = $("global-negative-prompt").value;
   const lines = prompts.filter(p => p.text && p.text.trim()).map(serializePrompt);
-  try {
+  const pending = saveJob.pending ??= new Map();
+  const previous = pending.get(job);
+  const write = async () => {
     await api(`/api/jobs/${job}`, { method: "PUT", body: { config, dataset } });
     await api(`/api/jobs/${job}/prompts`, { method: "PUT", body: { prompts: lines } });
+  };
+  const task = previous ? previous.then(write, write) : write();
+  pending.set(job, task);
+  try {
+    await task;
+    if (pending.get(job) !== task) return false;
   } catch (err) {
     showToast("Save failed: " + err.message);
     return false;
+  } finally {
+    if (pending.get(job) === task) pending.delete(job);
   }
   if (currentJob !== job) return false;
   // Update last saved state
@@ -1370,6 +1384,8 @@ $("cfg-step-profile").addEventListener("change", (e) => {
 // Show/hide LoRA-specific fields based on training type
 function updateTrainingTypeUI(type) {
   const isLora = type === "lora";
+  $("cfg-fp8-base").disabled = !isLora;
+  if (!isLora) $("cfg-fp8-base").checked = false;
   $("lora-config-section").classList.toggle("hidden", !isLora);
   $("fft-config-section").classList.toggle("hidden", isLora);
 
@@ -1480,8 +1496,20 @@ function serializePrompt(p) {
   return p.skip ? `# ${line}` : line;
 }
 function validNetworkSettings() {
-  if ($("cfg-training-type").value !== "full_finetune" &&
-      $("cfg-lx-algo").value === "dora" && Number($("cfg-network-dropout").value) > 0) {
+  if ($("cfg-training-type").value === "full_finetune") return true;
+  const args = Object.fromEntries(gatherNetworkArgs().map(s => s.split("=")));
+  const algo = (args.algo || "lora").toLowerCase();
+  if (algo !== "lora" && $("cfg-multigpu-mode").value === "tp_sp" &&
+      document.querySelectorAll('input[name="gpu-select"]:checked').length > 1) {
+    showToast("TP/SP supports ordinary LoRA only. Choose DDP or switch to LoRA.");
+    return false;
+  }
+  const rank = Number(args.rank_dropout ?? 0);
+  if (!(rank >= 0 && rank < 1)) {
+    showToast("Rank Dropout must be at least 0 and less than 1.");
+    return false;
+  }
+  if (algo === "dora" && Number($("cfg-network-dropout").value) > 0) {
     showToast("DoRA requires Network Dropout = 0. Use Module Dropout instead.");
     return false;
   }
@@ -1799,19 +1827,31 @@ async function loadCheckpoints() {
   }
 }
 // [AniDream patch] Disk usage & cleanup
-let storageInfo = null;
+let storageInfo = null, storageVersion = 0;
+function clearStorage() {
+  storageInfo = null;
+  storageVersion++;
+  $("storage-list").replaceChildren();
+  $("storage-summary").textContent = "";
+  $("btn-storage-cleanup").disabled = true;
+  $("storage-del-last-state").checked = false;
+}
 const fmtGB = (b) => (b / 1073741824).toFixed(2) + " GB";
 const fmtMB = (b) => b >= 1073741824 ? fmtGB(b) : (b / 1048576).toFixed(0) + " MB";
 async function loadStorage() {
   if (!currentJob) return;
   const jobAtStart = currentJob;
+  clearStorage();
+  const version = storageVersion;
   try {
-    storageInfo = await api(`/api/jobs/${currentJob}/storage`);
+    const data = await api(`/api/jobs/${jobAtStart}/storage`);
+    if (version !== storageVersion || currentJob !== jobAtStart) return;
+    storageInfo = { ...data, job: jobAtStart };
+    $("btn-storage-cleanup").disabled = false;
   } catch (err) {
-    $("storage-summary").innerHTML = `<small>Failed: ${err.message}</small>`;
+    if (version === storageVersion) $("storage-summary").textContent = "Failed: " + err.message;
     return;
   }
-  if (currentJob !== jobAtStart) return;
   const ck = storageInfo.checkpoints, st = storageInfo.states;
   const ckBytes = ck.reduce((s, c) => s + c.bytes, 0);
   const stBytes = st.reduce((s, c) => s + c.bytes, 0);
@@ -1825,14 +1865,18 @@ async function loadStorage() {
     const keep = c.step === null || c.name === newest;
     const row = document.createElement("label");
     row.style.cssText = "display:flex; gap:8px; align-items:center; font-size:0.85rem;";
-    row.innerHTML = `<input type="checkbox" class="storage-keep" data-name="${c.name}" ${keep ? "checked" : ""}>
-      <span style="flex:1;">${c.name}</span><span style="opacity:0.7;">${fmtMB(c.bytes)}</span>`;
+    const input = document.createElement("input");
+    input.type = "checkbox";
+    input.className = "storage-keep";
+    input.dataset.name = c.name;
+    input.checked = keep;
+    row.append(input, document.createTextNode(c.name + " · " + fmtMB(c.bytes)));
     list.appendChild(row);
   }
   if (!ck.length) list.innerHTML = "<small>No checkpoints yet.</small>";
 }
 function planCleanup() {
-  if (!storageInfo) return null;
+  if (!storageInfo || storageInfo.job !== currentJob) return null;
   const keep = new Set(Array.from(document.querySelectorAll(".storage-keep:checked")).map((e) => e.dataset.name));
   const delCk = storageInfo.checkpoints.filter((c) => !keep.has(c.name));
   const delLast = $("storage-del-last-state").checked;
@@ -1843,16 +1887,18 @@ function planCleanup() {
 }
 $("btn-storage-refresh").addEventListener("click", loadStorage);
 $("btn-storage-cleanup").addEventListener("click", () => {
+  const inventory = storageInfo;
   const plan = planCleanup();
   if (!plan || (!plan.delCk.length && !plan.delSt.length)) { showToast("Nothing to delete"); return; }
   const lines = [...plan.delCk.map((c) => c.name), ...plan.delSt.map((s) => s.name + "/")];
   const shown = lines.slice(0, 12).join("\n") + (lines.length > 12 ? `\n… and ${lines.length - 12} more` : "");
-  showConfirm("Delete files?",
+  showConfirm(`Delete files from ${inventory.job}?`,
     `This permanently deletes ${lines.length} item(s), ${fmtMB(plan.bytes)}:\n\n${shown}` +
     (plan.delLast ? "\n\nThe latest state is included — this job can't be resumed afterwards." : ""),
     async () => {
       try {
-        const r = await api(`/api/jobs/${currentJob}/cleanup`, {
+      if (storageInfo !== inventory || currentJob !== inventory.job) return;
+      const r = await api(`/api/jobs/${inventory.job}/cleanup`, {
           method: "POST",
           body: { delete_checkpoints: plan.delCk.map((c) => c.name), delete_states: plan.delSt.map((s) => s.name), allow_latest_state: plan.delLast },
         });
@@ -4054,11 +4100,23 @@ function adApplyPreset() {
   showToast("Preset applied — check the fields and Save");
 }
 
+let countVersion = 0;
+function resetImageCount() {
+  countVersion++;
+  $("ad-images").value = "";
+  $("ad-images-info").textContent = "Count or enter the image total for this job.";
+  adCalc();
+}
 async function adCount() {
+  resetImageCount();
+  const version = countVersion;
   const subs = currentSubsets.filter((s) => !s.is_reg && s.image_dir);
   if (!subs.length) { showToast("No dataset folders on the Dataset tab"); return; }
   try {
-    const r = await api("/api/count-images", { method: "POST", body: { dirs: subs.map((s) => s.image_dir) } });
+    const r = await api("/api/count-images", { method: "POST", body: {
+      dirs: subs.map((s) => s.image_dir), caption_extension: $("cfg-caption-ext").value || ".txt"
+    } });
+    if (version !== countVersion) return;
     let total = 0;
     const parts = [];
     r.results.forEach((x, i) => {
@@ -4070,7 +4128,7 @@ async function adCount() {
       if (x.captions < x.images) s += ` (no caption: ${x.images - x.captions})`;
       parts.push(s);
     });
-    if (total > 0) $("ad-images").value = total;
+    $("ad-images").value = total || "";
     $("ad-images-info").textContent = parts.join(" · ");
     adCalc();
   } catch (e) {
@@ -4125,17 +4183,27 @@ function renderQueue(q) {
     cur.classList.add("hidden");
   }
   const list = $("queue-list");
-  if (!q.items.length) {
-    list.innerHTML = '<li class="queue-empty">empty</li>';
-  } else {
-    list.innerHTML = q.items
-      .map(
-        (n, i) => `<li data-name="${escQ(n)}"><span class="q-name" title="${escQ(n)}">${escQ(n)}</span>` +
-          `<button class="q-btn" data-act="up" title="Move up" ${i === 0 ? "disabled" : ""}>▲</button>` +
-          `<button class="q-btn" data-act="down" title="Move down" ${i === q.items.length - 1 ? "disabled" : ""}>▼</button>` +
-          `<button class="q-btn" data-act="remove" title="Remove">✕</button></li>`,
-      )
-      .join("");
+  const signature = JSON.stringify(q.items);
+  if (list.dataset.items !== signature) {
+    const focused = list.contains(document.activeElement) ? document.activeElement : null;
+    const name = focused?.closest("li")?.dataset.name;
+    list.dataset.items = signature;
+    if (!q.items.length) {
+      list.innerHTML = '<li class="queue-empty">empty</li>';
+    } else {
+      list.innerHTML = q.items
+        .map(
+          (n, i) => `<li data-name="${escQ(n)}"><span class="q-name" title="${escQ(n)}">${escQ(n)}</span>` +
+            `<button class="q-btn" data-act="up" title="Move up" ${i === 0 ? "disabled" : ""}>▲</button>` +
+            `<button class="q-btn" data-act="down" title="Move down" ${i === q.items.length - 1 ? "disabled" : ""}>▼</button>` +
+            `<button class="q-btn" data-act="remove" title="Remove">✕</button></li>`,
+        )
+        .join("");
+    }
+    if (name) {
+      const row = Array.from(list.children).find(el => el.dataset.name === name);
+      row?.querySelector(`button[data-act="${focused.dataset.act}"]`)?.focus();
+    }
   }
   $("btn-queue-start").classList.toggle("hidden", !!q.active);
   $("btn-queue-pause").classList.toggle("hidden", !q.active);

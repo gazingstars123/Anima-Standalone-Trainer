@@ -966,6 +966,8 @@ def create_network(
     rank_dropout = kwargs.get("rank_dropout", None)
     if rank_dropout is not None:
         rank_dropout = float(rank_dropout)
+        if not 0 <= rank_dropout < 1:
+            raise ValueError("rank_dropout must be in [0, 1)")
     module_dropout = kwargs.get("module_dropout", None)
     if module_dropout is not None:
         module_dropout = float(module_dropout)
@@ -977,6 +979,8 @@ def create_network(
 
     # [AniDream patch] network type
     algo = str(kwargs.get("algo", "lora")).lower()
+    if algo != "lora" and getattr(unet, "_wdp_groups", None) is not None:
+        raise ValueError(f"{algo} is unsupported in TP/SP. Use LoRA or disable TP/SP.")
     extra = {}
     if algo == "lokr":
         factor = int(kwargs.get("factor", -1))
@@ -1253,6 +1257,8 @@ class LoRANetwork(torch.nn.Module):
                                 use_sp=False,  # read from child_module attribute
                                 seq_dim=1,     # Anima uses batch-first (B, S, D)
                             )
+                            if tp_cls is not None and module_class not in (LoRAModule, LoRAInfModule):
+                                raise ValueError("TP/SP supports ordinary LoRA only")
                             actual_class = tp_cls if tp_cls is not None else module_class
 
                             lora = actual_class(
@@ -1715,6 +1721,12 @@ class LoRANetwork(torch.nn.Module):
 
             org_module._lora_restored = False
             lora.enabled = False
+
+    def prepare_network(self, args):
+        if getattr(args, "scale_weight_norms", None) and any(
+            isinstance(layer, (LoHaModule, LoKrModule)) for layer in self.unet_loras + self.text_encoder_loras
+        ):
+            raise ValueError("scale_weight_norms is unsupported for LoHa and LoKr")
 
     def apply_max_norm_regularization(self, max_norm_value, device):
         downkeys = []

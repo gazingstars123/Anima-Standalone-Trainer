@@ -419,7 +419,7 @@
                         </div>
                         <!-- [AniDream patch] -->
                         <div class="form-group">
-                            <label><input type="checkbox" id="cfg-fp8-base"> FP8 Base Model (experimental)</label>
+                            <label><input type="checkbox" id="cfg-fp8-base"> FP8 Base Model (experimental, adapter training only)</label>
                             <small>Keeps the frozen DiT in FP8: saves ~2 GB VRAM. Not faster by itself on RTX 30xx, but the freed memory can let you turn off activation offload or raise batch size. Test on a short run first.</small>
                         </div>
                         <div class="form-row">
@@ -681,7 +681,7 @@
                             <div class="form-row">
                                 <div class="form-group"><label>LoRA+ Ratio</label><input type="number" id="cfg-lx-loraplus" min="0" step="1" placeholder="off (e.g. 16)">
                                     <small>LoRA up-matrices learn N× faster. Often 16. Not for Prodigy / DAdapt.</small></div>
-                                <div class="form-group"><label>Rank Dropout</label><input type="number" id="cfg-lx-rank-dropout" min="0" max="1" step="0.05" placeholder="0">
+                                <div class="form-group"><label>Rank Dropout</label><input type="number" id="cfg-lx-rank-dropout" min="0" max="0.999999" step="any" placeholder="0">
                                     <small>Against overfitting. 0.1 is a mild value.</small></div>
                                 <div class="form-group"><label>Module Dropout</label><input type="number" id="cfg-lx-module-dropout" min="0" max="1" step="0.05" placeholder="0"></div>
                             </div>
@@ -1372,7 +1372,7 @@
                     <div class="form-group" style="margin-top: 15px;">
                         <label>Model folders for job picker</label>
                         <textarea id="cfg-global-model-dirs" rows="3" placeholder="D:\Models\StableDiffusion&#10;D:\Models\StableDiffusion\merge"></textarea>
-                        <small>One folder per line. Models (&gt;1 GB .safetensors) from these folders and their subfolders appear in the job's "Base Model" list. The global DiT folder is always included.</small>
+                        <small>One folder per line. Models (&gt;1 GB .safetensors) from these folders and one level of subfolders appear in the job's "Base Model" list. The global DiT folder is always included.</small>
                     </div>
 
                     <div class="form-group" style="margin-top: 15px;">
