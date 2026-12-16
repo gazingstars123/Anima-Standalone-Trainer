@@ -1,75 +1,108 @@
-# AniDream patch для Anima-Standalone-Trainer
+# AniDream training features for Anima Standalone Trainer
 
-Изменённые файлы (все правки помечены комментарием `[AniDream patch]`):
-- `training-ui/server.js`
-- `training-ui/public/index.html`
-- `training-ui/public/js/app.js`
-- `networks/lora_anima.py` (раздел 6)
+These changes build on upstream commit `7f5c336`. The main implementation files are
+`training-ui/server.js`, `training-ui/public/index.html`, `training-ui/public/js/app.js`
+and `networks/lora_anima.py`. Search for `[AniDream patch]` to locate the original additions.
 
-Это личный форк. Upstream, на котором основан патч, — коммит `7f5c336`; все правки — отдельные коммиты поверх него.
-Обновиться с upstream: добавить его как remote `upstream`, затем `git fetch upstream` → `git merge upstream/main`.
+## 1. Choose a base model for each job
 
-## 1. Своя модель (DiT) у каждой задачи
-- Вкладка Network → поле «Base Model (DiT) for this job». Пусто = глобальная модель (старые задачи работают как раньше).
-- Выпадающий список: модели >1 ГБ из папки глобальной DiT и из папок, указанных в Global Settings → Application → «Model folders for job picker» (плюс один уровень подпапок).
-- Хранится в `config.toml` задачи как `[model_override] dit_path = "..."`.
-- Если файла нет — обучение не стартует, с понятной ошибкой.
-- Генерация сэмплов из интерфейса тоже использует модель задачи.
+In **Network → Base Model (DiT) for this job**, leave the field empty to use the global
+DiT. To select a different model, use the picker or enter its full path.
 
-## 2. Баги с нулями
-- Text Encoder LR: 0 больше не подменяется на 5e-5 при открытии задачи (`||` → `??`).
-- Network Alpha: можно 0 (= как dim) и дробные значения.
-- Save every N epochs / steps: можно 0 = сохранять только финальную модель (сервер не передаёт 0 в sd-scripts, там было бы деление на ноль).
-- Max Grad Norm: новое поле (раньше жёстко 1.0). 0 = клиппинг выключен.
+The picker looks for large `.safetensors` files (over 1 GiB) in the global DiT directory
+and the scan directories under **Global Settings → Application**. It checks each directory
+and one level of subdirectories. The job stores the selection as `dit_path` under
+`[model_override]` in `config.toml`. Training and sample generation use this model.
+If the file is missing, correct the path or clear the override before starting.
 
-## 3. Скрытые настройки LoRA (вкладка Network → «Advanced (Anima LoRA)»)
-Пишутся в `network_args`, старые задачи открываются как раньше (известные ключи из поля Network Args переезжают в поля).
-- Blocks to Train (`train_block_indices`), например `14-27`.
-- Ранг по типам слоёв: Self-Attn / Cross-Attn / MLP / Modulation (`self_attn_dim` …), 0 = не обучать этот тип.
-- LoRA+ (`loraplus_lr_ratio`), Rank Dropout, Module Dropout.
-- Train LLM Adapter (`train_llm_adapter=True`).
+## 2. Settings that accept zero
 
-## 4. Ещё в настройках обучения
-- FP8 Base Model (экспериментально, `fp8_base`) — экономит ~2 ГБ VRAM.
-- Validation Split / Validate Every N Steps — validation loss в TensorBoard.
-- Подсказка у Flash Attention: без пакета flash-attn галочка ничего не делает.
+| Setting | Meaning of zero |
+| --- | --- |
+| Text Encoder LR | Preserve an explicit zero when reopening the job. |
+| Network Alpha | Use the network dimension. Fractional values are also accepted. |
+| Save Every N Epochs / Steps | Save only the final model. The server omits the interval to avoid division by zero. |
+| Max Grad Norm | Disable gradient clipping. |
 
-## 5. Disk Usage & Cleanup (вкладка с Test Generation)
-- Сколько места занимают чекпоинты, состояния оптимизатора и сэмплы.
-- Галочки «оставить» у чекпоинтов (по умолчанию финальный и последний шаг), удаление старых `-stepNNN-state`.
-- Последний `-state` не удаляется без отдельной галочки (иначе не будет Auto-resume).
-- Удаление только после подтверждения со списком файлов; во время обучения запрещено.
+## 3. Advanced Anima LoRA settings
 
-## 6. LoKr / LoHa / DoRA (вкладка Network → Advanced → Network Type)
-- Network Type: LoRA (как раньше), LoKr, LoHa (оба LyCORIS-совместимые) или DoRA. Пишется в `network_args` как `algo=lokr|loha|dora`, для LoKr ещё `factor=N`.
-- LoKr — персонаж в одном стиле (меньше тащит стиль), LR обычно выше, чем у LoRA. Factor 8–16 или -1 = авто; очень большой Network Dim (например 100000) = полные матрицы.
-- LoHa — стили художников (больше мелких деталей при том же dim), dim 8–16, перегорает легче.
-- DoRA — LoRA + обучаемая «сила» правки (`dora_scale`), точнее держит персонажа, обучение медленнее.
-- Ключи стандартные (LoKr: `lokr_w1`, `lokr_w2`/`lokr_w2_a`+`lokr_w2_b`; LoHa: `hada_w1_a/b`, `hada_w2_a/b`; DoRA: `lora_down/up` + `dora_scale`): ComfyUI / SwarmUI грузят без плагинов, AnimaMerger тоже (DoRA — с моделью, во вкладке «Вшить LoRA»).
-- LoRA+ работает только с LoRA и DoRA, Rank Dropout — только с LoRA. Только обычное обучение на одной видеокарте (не TP/SP).
-- Test Generation в интерфейсе понимает все эти файлы.
+Open **Network → Advanced (Anima LoRA)**. The UI stores these options in
+`network_args` and populates the corresponding controls when loading an existing job.
 
-## 7. Пресеты и калькулятор шагов (вкладка Training, самый верх)
-- «What are you training?»: стиль (LoRA / LoHa), персонаж (LoRA / LoKr для датасета в одном стиле / DoRA), объект, концепт, концепт-тулкит.
-- «Apply preset» ставит тип сети, dim/alpha, LR (кроме Prodigy/DAdapt — там LR не трогается) и flow shift 3, и показывает подсказку по подписям для этого типа. Оптимизатор, разрешение и блоки не меняет. Всё можно поправить руками после.
-- Калькулятор: «Count» считает картинки (× повторы) в папках вкладки Dataset и показывает, у скольких нет подписи; эпохи берутся из пресета.
-  Шаги = картинки × эпохи ÷ (batch × accumulation × replicas), округление до 50, в пределах минимума/максимума пресета. Сохранение ≈ шаги/8, сэмплы ≈ шаги/6 с минимумом 250, но не больше округлённой четверти запуска. Для 50 шагов интервал равен 50. В DDP replicas — число копий модели, в TP/SP — 1.
-- Галочка «Base already knows it»: если персонаж/стиль/концепт уже есть в Anima под своим тегом — dim/alpha вдвое меньше (не ниже 8/4, у LoKr не меняется), эпохи и пределы шагов ×0.6, в подсказке — как выбрать триггер (родной тег базы) и что проверить до и во время обучения.
-- Пределы шагов пресета считаются с учётом batch × accumulation × replicas.
-- «Fill in steps» переключает на Steps и вписывает Max Steps / Save Every / Sample Every. Дальше обычный Save.
-- Работает без интернета: всё внутри интерфейса, подсчёт картинок — новый запрос сервера `/api/count-images` (после обновления перезапустить интерфейс).
+- **Blocks to Train** accepts ranges such as `14-27` in `train_block_indices`.
+- Set separate ranks for self-attention, cross-attention, MLP and modulation with
+  `self_attn_dim`, `cross_attn_dim`, `mlp_dim` and `mod_dim`. Zero skips that layer type.
+- **LoRA+** sets `loraplus_lr_ratio`. A UNet-only ratio stays scoped to the UNet.
+- **Rank Dropout** must be at least zero and less than one. **Module Dropout**
+  controls how often the trainer skips a whole adapter module.
+- **Train LLM Adapter** sets `train_llm_adapter=True`.
 
-## 8. Очередь обучения (боковая панель Jobs, внизу)
+## 4. Memory and validation
 
-Запускает обучения одно за другим, например несколько LoRA на ночь.
+- **FP8 Base Model** is experimental and available for adapter training only.
+  Memory savings depend on the model and hardware.
+- Use **Validation Split** and **Validate Every N Steps** to track validation loss in TensorBoard.
+- Flash Attention requires the `flash-attn` package.
 
-- **＋ Queue** (рядом с ▶ Train) добавляет открытую задачу в очередь. Несохранённые изменения сначала сохраняются.
-- **▶ Start** запускает очередь. Если обучение уже идёт (запущено вручную), очередь дождётся его конца и продолжит.
-- **⏸ Pause** — больше не запускать новые задачи; текущее обучение продолжается.
-- ▲ ▼ меняют порядок, ✕ убирает задачу, **Clear** убирает все ожидающие.
-- Когда обучение заканчивается, следующее стартует примерно через 8 секунд, чтобы видеокарта успела освободить память.
-- **Stop on error**: если задача упала (код выхода не 0), очередь встаёт на паузу, а не идёт дальше.
-- ⏹ Stop на задаче, которую запустила очередь, ставит очередь на паузу (к следующей задаче она не переходит).
-- Очередь хранится в `training-ui/queue.json` и переживает перезапуск интерфейса, но сама после перезапуска не стартует: нужно снова нажать ▶ Start.
+## 5. Disk Usage & Cleanup
 
-API сервера: `GET /api/queue`, `POST /api/queue/{add,remove,move,clear,start,pause,options}`. Логика запуска обучения вынесена в `startTrainingJob()`, ей пользуются и кнопка Train, и очередь; кнопка работает как раньше.
+Review the space used by checkpoints, optimizer states and samples in the test generation area.
+Check **Keep** beside every checkpoint you want to retain. The final and latest numbered
+checkpoints are selected by default. You can also remove older step states.
+
+The latest usable state has a separate deletion control. Removing it may prevent automatic
+resume. Check the job name and file list before confirming permanent deletion.
+Cleanup is unavailable while the job runs.
+
+## 6. Network types
+
+Choose **Network → Advanced → Network Type**. Standard LoRA is the default.
+The other choices set `algo=lokr`, `algo=loha` or `algo=dora` in `network_args`.
+
+| Adapter | Starting point | Weight keys |
+| --- | --- | --- |
+| LoKr | For a character dataset in one style, try factor 8–16 or -1 for automatic selection. | `lokr_w1` with `lokr_w2` or `lokr_w2_a` and `lokr_w2_b` |
+| LoHa | For detailed styles, try rank 8–16 and monitor samples for overfitting. | `hada_w1_a`, `hada_w1_b`, `hada_w2_a`, `hada_w2_b` |
+| DoRA | Learns a separate magnitude. Set Network Dropout to zero. | LoRA weights plus `dora_scale` |
+
+Test Generation supports these adapters. Use plain LoRA for TP/SP and Rank Dropout.
+LoRA+ supports LoRA and DoRA. Weight-norm clipping is unsupported for LoHa and LoKr.
+
+## 7. Presets and step calculator
+
+1. In **Training**, select a goal under **What are you training?**. Presets cover styles,
+   characters, objects and concepts. Use **Base already knows it** when the base model
+   already recognizes your trigger. This reduces the epoch and step targets and, where
+   applicable, the rank and alpha.
+2. **Apply preset** sets the adapter type, rank, alpha, flow shift and learning rate.
+   Prodigy and DAdapt retain their learning rate. Review the captioning guidance before training.
+3. **Count** scans the folders on the Dataset tab, applies repeats, skips regularization
+   subsets and reports missing captions using the configured extension. You can also
+   enter the total manually. The local endpoint is `POST /api/count-images`.
+4. Check the epochs and recommended steps. **Fill in steps** switches to step scheduling
+   and fills in **Max Steps**, the save interval and the sample interval. Review and save the job.
+
+```text
+effective batch = batch size × gradient accumulation × data replicas
+steps ≈ images including repeats × epochs / effective batch
+```
+
+DDP uses the selected replica count. TP/SP counts as one replica. The calculator rounds
+to multiples of 50 and applies the preset limits using the effective batch. The save interval
+is about one eighth of the run. The sample interval targets one sixth with a minimum of
+250 steps, capped at roughly one quarter of the run rounded to 50. A 50-step run therefore
+samples every 50 steps.
+
+## 8. Sequential training queue
+
+Use **+ Queue** beside **Train** to save pending changes and add the current job.
+In the Jobs sidebar, choose **Start**. If training is already running, the queue waits.
+After a job finishes, the queue normally waits about eight seconds for GPU memory to clear.
+
+- **Pause** lets the current job finish and holds pending jobs.
+- Use the arrows to reorder jobs, **×** to remove one or **Clear** to remove all waiting jobs.
+- **Stop on error** pauses the queue after a nonzero exit code.
+- **Stop** on a job started by the queue also pauses the queue.
+- Pending jobs persist in `training-ui/queue.json`. After a server restart, press **Start** to continue.
+
+The server exposes `GET /api/queue` and `POST /api/queue/{add,remove,move,clear,start,pause,options}`.
